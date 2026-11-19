@@ -91,6 +91,12 @@ meta_kms_plane_get_id (MetaKmsPlane *plane)
   return plane->id;
 }
 
+gboolean
+meta_kms_plane_is_fake (MetaKmsPlane *plane)
+{
+  return plane->is_fake;
+}
+
 MetaKmsPlaneType
 meta_kms_plane_get_plane_type (MetaKmsPlane *plane)
 {

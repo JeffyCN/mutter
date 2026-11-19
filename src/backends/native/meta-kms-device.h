@@ -60,6 +60,16 @@ GList * meta_kms_device_get_crtcs (MetaKmsDevice *device);
 META_EXPORT_TEST
 GList * meta_kms_device_get_planes (MetaKmsDevice *device);
 
+gboolean meta_kms_device_prepare_plane_snapshot (MetaKmsDevice *device);
+
+/* Returns FALSE for unknown state; a known plane with crtc_id 0 is idle. */
+gboolean
+meta_kms_device_get_plane_snapshot_state (MetaKmsDevice *device,
+                                          MetaKmsPlane  *plane,
+                                          uint32_t      *out_crtc_id);
+
+void meta_kms_device_clear_plane_snapshot (MetaKmsDevice *device);
+
 gboolean meta_kms_device_has_cursor_plane_for (MetaKmsDevice*device,
                                                MetaKmsCrtc  *crtc);
 

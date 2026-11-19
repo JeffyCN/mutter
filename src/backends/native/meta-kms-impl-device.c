@@ -332,6 +332,76 @@ ensure_device_file (MetaKmsImplDevice  *impl_device,
   return TRUE;
 }
 
+GHashTable *
+meta_kms_impl_device_read_plane_snapshot (MetaKmsImplDevice *impl_device)
+{
+  MetaKmsImplDevicePrivate *priv =
+    meta_kms_impl_device_get_instance_private (impl_device);
+  g_autoptr (GError) error = NULL;
+  GHashTable *snapshot;
+  GList *l;
+  int fd;
+
+  meta_assert_in_kms_impl (meta_kms_impl_get_kms (priv->impl));
+  meta_assert_is_waiting_for_kms_impl_task (
+    meta_kms_impl_get_kms (priv->impl));
+
+  snapshot = g_hash_table_new_full (g_direct_hash,
+                                    g_direct_equal,
+                                    g_object_unref,
+                                    NULL);
+
+  if (!ensure_device_file (impl_device, &error))
+    {
+      /* NULL means "readback failed": the caller must fall back to the
+       * snapshot-less assignment instead of treating every plane as
+       * unknown-and-skipped (which would fail config assignment). */
+      g_warning ("Failed to open '%s' for plane state readback: %s",
+                 priv->path,
+                 error ? error->message : "unknown error");
+      g_hash_table_unref (snapshot);
+      return NULL;
+    }
+
+  meta_kms_impl_device_hold_fd (impl_device);
+  fd = meta_kms_impl_device_get_fd (impl_device);
+
+  for (l = priv->planes; l; l = l->next)
+    {
+      MetaKmsPlane *plane = l->data;
+      drmModePlane *drm_plane;
+      uint32_t crtc_id;
+      MetaKmsPlaneType plane_type = meta_kms_plane_get_plane_type (plane);
+
+      if ((plane_type != META_KMS_PLANE_TYPE_PRIMARY &&
+           plane_type != META_KMS_PLANE_TYPE_CURSOR) ||
+          meta_kms_plane_is_fake (plane))
+        continue;
+
+      drm_plane = drmModeGetPlane (fd, meta_kms_plane_get_id (plane));
+      if (!drm_plane)
+        continue;
+
+      if (drm_plane->crtc_id == 0 && drm_plane->fb_id == 0)
+        crtc_id = 0;
+      else if (drm_plane->crtc_id != 0 && drm_plane->fb_id != 0)
+        crtc_id = drm_plane->crtc_id;
+      else
+        {
+          drmModeFreePlane (drm_plane);
+          continue;
+        }
+
+      g_hash_table_insert (snapshot, g_object_ref (plane),
+                           GUINT_TO_POINTER (crtc_id));
+      drmModeFreePlane (drm_plane);
+    }
+
+  meta_kms_impl_device_unhold_fd (impl_device);
+
+  return snapshot;
+}
+
 gboolean
 meta_kms_impl_device_lease_objects (MetaKmsImplDevice  *impl_device,
                                     GList              *connectors,

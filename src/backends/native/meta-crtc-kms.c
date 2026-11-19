@@ -310,6 +310,7 @@ find_unassigned_plane (MetaCrtcKms      *crtc_kms,
   MetaKmsCrtc *kms_crtc = meta_crtc_kms_get_kms_crtc (crtc_kms);
   MetaKmsDevice *kms_device = meta_kms_crtc_get_device (kms_crtc);
   MetaKmsPlane *assigned_plane = crtc_assigned_plane (crtc_kms, kms_plane_type);
+  MetaKmsPlane *idle_plane = NULL;
   GList *l;
 
   if (assigned_plane)
@@ -338,16 +339,34 @@ find_unassigned_plane (MetaCrtcKms      *crtc_kms,
       if (is_plane_active (kms_device, kms_plane))
         continue;
 
-      meta_topic (META_DEBUG_KMS,
-                  "Plane %u is unassigned and can be used as %s for CRTC %u\n",
-                  meta_kms_plane_get_id (kms_plane),
-                  meta_kms_plane_type_to_string (kms_plane_type),
-                  meta_kms_crtc_get_id (kms_crtc));
+      {
+        uint32_t current_crtc_id = 0;
+        gboolean is_known;
 
-      return kms_plane;
+        is_known = meta_kms_device_get_plane_snapshot_state (kms_device,
+                                                             kms_plane,
+                                                             &current_crtc_id);
+        if (!is_known)
+          continue;
+
+        if (current_crtc_id == meta_kms_crtc_get_id (kms_crtc))
+          return kms_plane;
+
+        if (current_crtc_id == 0 && !idle_plane)
+          idle_plane = kms_plane;
+      }
     }
 
-  return NULL;
+  if (idle_plane)
+    {
+      meta_topic (META_DEBUG_KMS,
+                  "Plane %u is unassigned and can be used as %s for CRTC %u\n",
+                  meta_kms_plane_get_id (idle_plane),
+                  meta_kms_plane_type_to_string (kms_plane_type),
+                  meta_kms_crtc_get_id (kms_crtc));
+    }
+
+  return idle_plane;
 }
 
 static gboolean

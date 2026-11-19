@@ -65,6 +65,8 @@ MetaKmsDevice * meta_kms_plane_get_device (MetaKmsPlane *plane);
 META_EXPORT_TEST
 uint32_t meta_kms_plane_get_id (MetaKmsPlane *plane);
 
+gboolean meta_kms_plane_is_fake (MetaKmsPlane *plane);
+
 META_EXPORT_TEST
 MetaKmsPlaneType meta_kms_plane_get_plane_type (MetaKmsPlane *plane);
 

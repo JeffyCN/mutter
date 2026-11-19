@@ -64,6 +64,8 @@ struct _MetaKmsDevice
   GList *crtcs;
   GList *connectors;
   GList *planes;
+  /* Main-thread-only state for one configuration assignment batch. */
+  GHashTable *plane_snapshot;
 
   MetaKmsDeviceCaps caps;
 
@@ -198,6 +200,78 @@ GList *
 meta_kms_device_get_planes (MetaKmsDevice *device)
 {
   return device->planes;
+}
+
+static gpointer
+read_plane_snapshot_in_impl (MetaThreadImpl  *thread_impl,
+                             gpointer         user_data,
+                             GError         **error)
+{
+  MetaKmsDevice *device = user_data;
+
+  (void) thread_impl;
+  (void) error;
+
+  return meta_kms_impl_device_read_plane_snapshot (device->impl_device);
+}
+
+gboolean
+meta_kms_device_prepare_plane_snapshot (MetaKmsDevice *device)
+{
+  meta_assert_not_in_kms_impl (device->kms);
+
+  if (device->plane_snapshot)
+    return TRUE;
+
+  device->plane_snapshot =
+    meta_kms_run_impl_task_sync (device->kms,
+                                 read_plane_snapshot_in_impl,
+                                 device,
+                                 NULL);
+
+  return device->plane_snapshot != NULL;
+}
+
+gboolean
+meta_kms_device_get_plane_snapshot_state (MetaKmsDevice *device,
+                                          MetaKmsPlane  *plane,
+                                          uint32_t      *out_crtc_id)
+{
+  gpointer crtc_id;
+
+  meta_assert_not_in_kms_impl (device->kms);
+
+  if (out_crtc_id)
+    *out_crtc_id = 0;
+
+  if (!device->plane_snapshot)
+    {
+      /* Readback failed (or never prepared): degrade to the legacy
+       * first-fit assignment by treating every plane as idle. */
+      if (out_crtc_id)
+        *out_crtc_id = 0;
+      return TRUE;
+    }
+
+  if (meta_kms_plane_is_fake (plane))
+    return TRUE;
+
+  if (!g_hash_table_lookup_extended (device->plane_snapshot, plane, NULL,
+                                     &crtc_id))
+    return FALSE;
+
+  if (out_crtc_id)
+    *out_crtc_id = GPOINTER_TO_UINT (crtc_id);
+
+  return TRUE;
+}
+
+void
+meta_kms_device_clear_plane_snapshot (MetaKmsDevice *device)
+{
+  meta_assert_not_in_kms_impl (device->kms);
+
+  g_clear_pointer (&device->plane_snapshot, g_hash_table_unref);
 }
 
 static gboolean
@@ -807,6 +881,8 @@ static void
 meta_kms_device_finalize (GObject *object)
 {
   MetaKmsDevice *device = META_KMS_DEVICE (object);
+
+  g_clear_pointer (&device->plane_snapshot, g_hash_table_unref);
 
   g_free (device->path);
   g_free (device->driver_name);

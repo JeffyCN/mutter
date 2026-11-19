@@ -259,6 +259,7 @@ meta_monitor_manager_native_apply_monitors_config (MetaMonitorManager        *ma
 {
   GPtrArray *crtc_assignments;
   GPtrArray *output_assignments;
+  g_autoptr (GPtrArray) plane_snapshot_devices = NULL;
 
   if (!config)
     {
@@ -278,11 +279,42 @@ meta_monitor_manager_native_apply_monitors_config (MetaMonitorManager        *ma
       return TRUE;
     }
 
+  plane_snapshot_devices =
+    g_ptr_array_new_with_free_func ((GDestroyNotify)
+                                    meta_kms_device_clear_plane_snapshot);
+  for (GList *l = meta_backend_get_gpus (
+         meta_monitor_manager_get_backend (manager)); l; l = l->next)
+    {
+      MetaGpu *gpu = l->data;
+      MetaKmsDevice *device;
+
+      if (!META_IS_GPU_KMS (gpu))
+        continue;
+
+      device = meta_gpu_kms_get_kms_device (META_GPU_KMS (gpu));
+      if (g_ptr_array_find (plane_snapshot_devices, device, NULL))
+        continue;
+
+      if (!meta_kms_device_prepare_plane_snapshot (device))
+        {
+          /* Degrade to the snapshot-less assignment instead of failing
+           * the whole config: get_plane_snapshot_state treats a missing
+           * snapshot as "all idle" (legacy first-fit). */
+          g_warning ("Failed to prepare KMS plane snapshot for %s, "
+                     "falling back to first-fit plane assignment",
+                     meta_kms_device_get_path (device));
+        }
+
+      g_ptr_array_add (plane_snapshot_devices, device);
+    }
+
   if (!meta_monitor_config_manager_assign (manager, config,
                                            &crtc_assignments,
                                            &output_assignments,
                                            error))
     return FALSE;
+
+  g_clear_pointer (&plane_snapshot_devices, g_ptr_array_unref);
 
   if (method == META_MONITORS_CONFIG_METHOD_VERIFY)
     {
