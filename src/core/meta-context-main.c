@@ -25,7 +25,7 @@
 #include <glib.h>
 #include <gio/gio.h>
 
-#ifdef HAVE_WAYLAND
+#ifdef HAVE_LOGIND
 #include <systemd/sd-login.h>
 #endif
 
@@ -174,6 +174,7 @@ find_session_type (GError **error)
   gboolean is_tty = FALSE;
   int ret, i;
 
+#ifdef HAVE_LOGIND
   ret = sd_pid_get_session (0, &session_id);
   if (ret == 0 && session_id != NULL)
     {
@@ -208,7 +209,9 @@ find_session_type (GError **error)
         }
     }
   g_strfreev (sessions);
+#endif
 
+  /* Without logind the session type comes from the environment */
   session_type_env = g_getenv ("XDG_SESSION_TYPE");
   if (session_type_is_supported (session_type_env))
     {

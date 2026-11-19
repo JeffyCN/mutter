@@ -95,9 +95,7 @@
 #include "wayland/meta-wayland.h"
 #endif
 
-#ifdef HAVE_LOGIND
 #include "backends/meta-launcher.h"
-#endif
 
 #ifdef HAVE_LIBGUDEV
 #include "backends/meta-udev.h"
@@ -155,9 +153,7 @@ struct _MetaBackendPrivate
   MetaIdleManager *idle_manager;
   MetaRenderer *renderer;
   MetaColorManager *color_manager;
-#ifdef HAVE_LOGIND
   MetaLauncher *launcher;
-#endif
 #ifdef HAVE_LIBGUDEV
   MetaUdev *udev;
 #endif
@@ -277,9 +273,7 @@ meta_backend_finalize (GObject *object)
   g_cancellable_cancel (priv->cancellable);
   g_clear_object (&priv->cancellable);
 
-#ifdef HAVE_LOGIND
   g_clear_object (&priv->launcher);
-#endif
 
 #ifdef HAVE_LIBGUDEV
   g_clear_object (&priv->udev);
@@ -1025,6 +1019,7 @@ on_session_active_changed (MetaLauncher *launcher,
   else
     meta_backend_pause (backend);
 }
+#endif
 
 static gboolean
 meta_backend_create_launcher (MetaBackend   *backend,
@@ -1034,10 +1029,17 @@ meta_backend_create_launcher (MetaBackend   *backend,
   g_autoptr (MetaLauncher) launcher = NULL;
   gboolean ret;
 
+  if (!META_BACKEND_GET_CLASS (backend)->create_launcher)
+    {
+      *launcher_out = NULL;
+      return TRUE;
+    }
+
   ret = META_BACKEND_GET_CLASS (backend)->create_launcher (backend,
                                                            &launcher,
                                                            error);
 
+#ifdef HAVE_LOGIND
   if (launcher)
     {
       g_signal_connect_object (launcher, "notify::session-active",
@@ -1045,11 +1047,11 @@ meta_backend_create_launcher (MetaBackend   *backend,
                                backend,
                                G_CONNECT_DEFAULT);
     }
+#endif
 
   *launcher_out = g_steal_pointer (&launcher);
   return ret;
 }
-#endif
 
 static MetaMonitorManager *
 meta_backend_create_monitor_manager (MetaBackend *backend,
@@ -1358,10 +1360,8 @@ meta_backend_initable_init (GInitable     *initable,
              system_bus_gotten_cb,
              backend);
 
-#ifdef HAVE_LOGIND
   if (!meta_backend_create_launcher (backend, &priv->launcher, error))
-      return FALSE;
-#endif
+    return FALSE;
 
 #ifdef HAVE_LIBGUDEV
   priv->udev = meta_udev_new (backend);
@@ -1560,7 +1560,6 @@ meta_backend_get_color_manager (MetaBackend *backend)
   return priv->color_manager;
 }
 
-#ifdef HAVE_LOGIND
 MetaLauncher *
 meta_backend_get_launcher (MetaBackend *backend)
 {
@@ -1568,7 +1567,6 @@ meta_backend_get_launcher (MetaBackend *backend)
 
   return priv->launcher;
 }
-#endif
 
 #ifdef HAVE_LIBGUDEV
 MetaUdev *

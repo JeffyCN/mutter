@@ -255,10 +255,6 @@ endif
 
 have_libgudev = get_option('udev')
 if have_libgudev
-  if not have_logind
-    error('The udev support requires logind')
-  endif
-
   libudev_dep = dependency('libudev', version: udev_req)
   gudev_dep = dependency('gudev-1.0', version: gudev_req)
   udev_dep = dependency('udev')
@@ -273,10 +269,6 @@ have_native_backend = get_option('native_backend')
 if have_native_backend
   libgbm_dep = dependency('gbm', version: gbm_req)
   libinput_dep = dependency('libinput', version: libinput_req)
-
-  if not have_logind
-    error('The native backend requires logind to be enabled')
-  endif
 
   if not have_egl
     error('The native backend requires EGL to be enabled')

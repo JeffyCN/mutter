@@ -244,18 +244,11 @@ meta_device_pool_open (MetaDevicePool       *pool,
       return file;
     }
 
-  if (flags & META_DEVICE_FILE_FLAG_TAKE_CONTROL)
+  if ((flags & META_DEVICE_FILE_FLAG_TAKE_CONTROL) && pool->session_proxy)
     {
       meta_topic (META_DEBUG_BACKEND,
                   "Opening and taking control of device file '%s'",
                   path);
-
-      if (!pool->session_proxy)
-        {
-          g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
-                       "Can't take control without logind session");
-          return NULL;
-        }
 
       if (!get_device_info_from_path (path, &major, &minor))
         {
@@ -281,6 +274,10 @@ meta_device_pool_open (MetaDevicePool       *pool,
         open_flags = O_RDONLY;
       else
         open_flags = O_RDWR;
+      /* Match logind TakeDevice semantics: returned fds are non-blocking
+       * (libinput's evdev drain relies on it and would block forever
+       * otherwise). Non-blocking is harmless for the KMS device too. */
+      open_flags |= O_NONBLOCK;
       open_flags |= O_CLOEXEC;
 
       do
@@ -320,7 +317,7 @@ release_device_file (MetaDevicePool *pool,
 
   pool->files = g_list_remove (pool->files, file);
 
-  if (file->flags & META_DEVICE_FILE_FLAG_TAKE_CONTROL)
+  if ((file->flags & META_DEVICE_FILE_FLAG_TAKE_CONTROL) && file->major >= 0)
     {
       MetaDBusLogin1Session *session_proxy;
 

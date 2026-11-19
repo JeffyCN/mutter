@@ -931,6 +931,10 @@ if have_logind
     'backends/meta-launcher.c',
     'backends/meta-launcher.h',
   ]
+else
+  mutter_sources += [
+    'backends/meta-launcher-stub.c',
+  ]
 endif
 
 mutter_private_enum_sources = [

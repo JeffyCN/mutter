@@ -159,7 +159,10 @@ meta_udev_is_drm_device (MetaUdev    *udev,
       const char *device_seat;
       const char *seat_id;
 
-      g_return_val_if_fail (launcher, TRUE);
+      /* Backends without a launcher (e.g. X11 without logind) do not
+       * bind to a specific seat. */
+      if (!launcher)
+        return TRUE;
 
       device_seat = g_udev_device_get_property (device, "ID_SEAT");
       if (!device_seat)
