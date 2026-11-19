@@ -50,9 +50,13 @@
 #include "backends/meta-egl.h"
 #include "backends/meta-gles3-table.h"
 #include "backends/meta-gles3.h"
+#include "backends/native/meta-gpu-kms.h"
 #include "backends/native/meta-renderer-native-private.h"
 #include "cogl/cogl.h"
 #include "cogl/cogl/cogl-texture-2d.h"
+#include <fcntl.h>
+#include <gbm.h>
+#include <unistd.h>
 
 #ifndef GL_TEXTURE_EXTERNAL_OES
 #define GL_TEXTURE_EXTERNAL_OES 0x8D65
@@ -1990,9 +1994,192 @@ init_format_table (MetaWaylandDmaBufManager *dma_buf_manager)
     meta_anonymous_file_new (size, (uint8_t *) format_table);
 }
 
+/* Probe whether the EGL implementation can actually import the given
+ * drm format: allocate a small linear gbm buffer and run a canonical
+ * EGL_LINUX_DMA_BUF_EXT import on it. Some blobs advertise YUV
+ * formats through eglQueryDmaBufFormatsEXT while their import path
+ * rejects every YUV format with EGL_BAD_PARAMETER; advertising those
+ * turns clients' immediate imports into fatal protocol errors.
+ * Formats the allocator cannot provide stay advertised (unknown
+ * capability, not a proven failure). */
+static gboolean
+dmabuf_format_import_probe (MetaEgl           *egl,
+                            EGLDisplay         egl_display,
+                            struct gbm_device *gbm,
+                            uint32_t           format)
+{
+  struct gbm_bo *bo;
+  EGLImageKHR egl_image;
+  EGLint attribs[32];
+  int probe_fds[2] = { -1, -1 };
+  uint64_t modifier;
+  gboolean use_modifier;
+  int fd, plane_count, i;
+  gboolean ok = FALSE;
+
+  bo = gbm_bo_create (gbm, 64, 64, format, GBM_BO_USE_LINEAR);
+  if (!bo)
+    {
+      g_message ("[dmabuf-probe] %.4s: kept (gbm alloc unsupported)",
+                 (char *) &format);
+      return TRUE;
+    }
+
+  modifier = gbm_bo_get_modifier (bo);
+  /* Same rule as MODIFIER_IS_VALID in meta_egl.c: LINEAR and
+   * DRM_FORMAT_MOD_INVALID must be omitted, not sent as attributes. */
+  use_modifier = modifier != DRM_FORMAT_MOD_INVALID &&
+                 modifier != DRM_FORMAT_MOD_LINEAR;
+  fd = gbm_bo_get_fd (bo);
+  if (fd < 0)
+    {
+      gbm_bo_destroy (bo);
+      return TRUE;
+    }
+
+  i = 0;
+  attribs[i++] = EGL_WIDTH;
+  attribs[i++] = 64;
+  attribs[i++] = EGL_HEIGHT;
+  attribs[i++] = 64;
+  attribs[i++] = EGL_LINUX_DRM_FOURCC_EXT;
+  attribs[i++] = format;
+  for (plane_count = 0; plane_count < 2; plane_count++)
+    {
+      if (plane_count >= gbm_bo_get_plane_count (bo))
+        break;
+      probe_fds[plane_count] =
+        plane_count == 0 ? fd : gbm_bo_get_fd_for_plane (bo, plane_count);
+      if (probe_fds[plane_count] < 0)
+        {
+          /* Per-plane export unsupported: capability unknown, keep
+           * the format rather than import-test it with fd -1. */
+          g_message ("[dmabuf-probe] %.4s: kept (plane %d fd export "
+                     "unsupported)", (char *) &format, plane_count);
+          if (probe_fds[1] >= 0 && probe_fds[1] != probe_fds[0])
+            close (probe_fds[1]);
+          close (fd);
+          gbm_bo_destroy (bo);
+          return TRUE;
+        }
+      /* FD/OFFSET/PITCH are a stride-3 enum family
+       * (PLANE0_FD=0x3272 .. PLANE1_FD=0x3275). */
+      attribs[i++] = EGL_DMA_BUF_PLANE0_FD_EXT + 3 * plane_count;
+      attribs[i++] = probe_fds[plane_count];
+      attribs[i++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT + 3 * plane_count;
+      attribs[i++] = gbm_bo_get_offset (bo, plane_count);
+      attribs[i++] = EGL_DMA_BUF_PLANE0_PITCH_EXT + 3 * plane_count;
+      attribs[i++] = gbm_bo_get_stride_for_plane (bo, plane_count);
+      if (use_modifier)
+        {
+          /* MODIFIER_LO/HI are stride-2 enum blocks (0x3443..0x3446),
+           * unlike the stride-3 FD/OFFSET/PITCH block above. */
+          attribs[i++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT + 2 * plane_count;
+          attribs[i++] = (EGLint) (modifier & 0xFFFFFFFFu);
+          attribs[i++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT + 2 * plane_count;
+          attribs[i++] = (EGLint) (modifier >> 32);
+        }
+    }
+  /* YUV hints are sent for RGB probes too: empirically tolerated by
+   * this blob (verified EGL_SUCCESS on XRGB8888) and the spec treats
+   * them as undefined-for-RGB rather than an error. */
+  attribs[i++] = EGL_YUV_COLOR_SPACE_HINT_EXT;
+  attribs[i++] = EGL_ITU_REC601_EXT;
+  attribs[i++] = EGL_SAMPLE_RANGE_HINT_EXT;
+  attribs[i++] = EGL_YUV_NARROW_RANGE_EXT;
+  attribs[i++] = EGL_NONE;
+
+  egl_image = meta_egl_create_image (egl, egl_display, EGL_NO_CONTEXT,
+                                     EGL_LINUX_DMA_BUF_EXT,
+                                     (EGLClientBuffer) NULL, attribs,
+                                     NULL);
+  ok = egl_image != EGL_NO_IMAGE_KHR;
+  g_message ("[dmabuf-probe] %.4s: %s", (char *) &format,
+             ok ? "import ok" : "import REJECTED - dropped");
+  if (ok)
+    meta_egl_destroy_image (egl, egl_display, egl_image, NULL);
+
+  for (plane_count = 1; plane_count < 2; plane_count++)
+    {
+      if (probe_fds[plane_count] >= 0 &&
+          probe_fds[plane_count] != probe_fds[0])
+        close (probe_fds[plane_count]);
+    }
+  close (fd);
+  gbm_bo_destroy (bo);
+
+  return ok;
+}
+
+static void
+filter_formats_by_import_capability (MetaWaylandDmaBufManager  *dma_buf_manager,
+                                     MetaEgl                   *egl,
+                                     EGLDisplay                 egl_display,
+                                     const char                *device_path)
+{
+  GArray *formats = dma_buf_manager->formats;
+  struct gbm_device *gbm;
+  int fd;
+  guint i;
+
+  /* Some EGL stacks (this blob) do not resolve eglQueryDisplayAttribEXT,
+   * leaving device_path NULL; fall back to the first KMS GPU. */
+  if (!device_path)
+    {
+      GList *gpus = meta_backend_get_gpus (meta_context_get_backend (
+          meta_wayland_compositor_get_context (dma_buf_manager->compositor)));
+
+      if (gpus)
+        device_path = meta_gpu_kms_get_file_path (META_GPU_KMS (gpus->data));
+    }
+
+  if (!device_path)
+    {
+      g_warning ("dmabuf: no DRM device file, skipping import probe");
+      return;
+    }
+
+  fd = open (device_path, O_RDWR | O_CLOEXEC);
+  if (fd < 0)
+    return;
+
+  gbm = gbm_create_device (fd);
+  if (!gbm)
+    {
+      close (fd);
+      return;
+    }
+
+  for (i = 0; i < formats->len;)
+    {
+      MetaWaylandDmaBufFormat *fmt =
+        &g_array_index (formats, MetaWaylandDmaBufFormat, i);
+
+      if (!dmabuf_format_import_probe (egl, egl_display, gbm,
+                                       fmt->drm_format))
+        {
+          g_array_remove_index (formats, i);
+          continue;
+        }
+      i++;
+    }
+
+  gbm_device_destroy (gbm);
+  close (fd);
+
+  if (formats->len == 0)
+    g_warning ("dmabuf: no advertised format passed the import probe");
+
+  /* Compact the table: every surviving entry must carry its new index,
+   * the feedback paths send these indices to clients verbatim. */
+  for (i = 0; i < formats->len; i++)
+    g_array_index (formats, MetaWaylandDmaBufFormat, i).table_index = i;
+}
+
 static gboolean
 init_formats (MetaWaylandDmaBufManager  *dma_buf_manager,
               EGLDisplay                 egl_display,
+              const char                *device_path,
               GError                   **error)
 {
   MetaContext *context = dma_buf_manager->compositor->context;
@@ -2037,6 +2224,9 @@ init_formats (MetaWaylandDmaBufManager  *dma_buf_manager,
                    "compositor");
       return FALSE;
     }
+
+  filter_formats_by_import_capability (dma_buf_manager, egl, egl_display,
+                                       device_path);
 
   init_format_table (dma_buf_manager);
   return TRUE;
@@ -2170,7 +2360,8 @@ initialize:
   dma_buf_manager->compositor = compositor;
   dma_buf_manager->main_device_id = device_id;
 
-  if (!init_formats (dma_buf_manager, egl_display, &local_error))
+  if (!init_formats (dma_buf_manager, egl_display, device_path,
+                     &local_error))
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                    "No supported formats detected: %s", local_error->message);
