@@ -791,6 +791,17 @@ cogl_driver_gles2_update_features (CoglDriver   *driver,
     COGL_FLAGS_SET (private_features,
                     COGL_PRIVATE_FEATURE_TEXTURE_2D_FROM_EGL_IMAGE, TRUE);
 
+  /* GL_OES_EGL_image_external: sample whole-buffer YUV EGLImages
+   * through GL_TEXTURE_EXTERNAL_OES. Mali blobs reject the per-plane
+   * GR88 chroma import (EGL_BAD_MATCH), so YUV dma-buf compositing
+   * needs the external path; the hardware converts colors at sample
+   * time for the 4:2:0 family. */
+  if ((_cogl_check_extension ("GL_OES_EGL_image_external", gl_extensions) ||
+       _cogl_check_extension ("GL_OES_EGL_image_external_essl3", gl_extensions)) &&
+      context->glEGLImageTargetTexture2D)
+    COGL_FLAGS_SET (context->features,
+                    COGL_FEATURE_ID_TEXTURE_EGL_IMAGE_EXTERNAL, TRUE);
+
   if (_cogl_check_extension ("GL_OES_packed_depth_stencil", gl_extensions))
     COGL_FLAGS_SET (private_features,
                     COGL_PRIVATE_FEATURE_OES_PACKED_DEPTH_STENCIL, TRUE);

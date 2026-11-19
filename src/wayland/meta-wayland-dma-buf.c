@@ -48,7 +48,16 @@
 #include "backends/meta-backend-private.h"
 #include "backends/meta-egl-ext.h"
 #include "backends/meta-egl.h"
+#include "backends/meta-gles3-table.h"
+#include "backends/meta-gles3.h"
+#include "backends/native/meta-renderer-native-private.h"
 #include "cogl/cogl.h"
+#include "cogl/cogl/cogl-texture-2d.h"
+
+#ifndef GL_TEXTURE_EXTERNAL_OES
+#define GL_TEXTURE_EXTERNAL_OES 0x8D65
+#endif
+
 #include "common/meta-cogl-drm-formats.h"
 #include "common/meta-drm-format-helpers.h"
 #include "compositor/meta-multi-texture-format-private.h"
@@ -362,6 +371,163 @@ meta_wayland_dma_buf_feedback_copy (MetaWaylandDmaBufFeedback *feedback)
   return new_feedback;
 }
 
+typedef struct _Nv12ExtOesAllocData
+{
+  MetaEgl    *egl;
+  MetaGles3  *gles3;
+  EGLDisplay  egl_display;
+  EGLImageKHR egl_image;
+} Nv12ExtOesAllocData;
+
+/* Invoked by cogl with the EXTERNAL texture object created and bound;
+ * attach the EGL image holding the whole NV12 buffer so the hardware
+ * converts colors while sampling. */
+static gboolean
+nv12_ext_oes_allocate (CoglTexture2D *texture,
+                       gpointer       user_data,
+                       GError       **error)
+{
+  Nv12ExtOesAllocData *data = user_data;
+  MetaGles3Table *table = meta_gles3_get_table (data->gles3);
+
+  meta_gles3_ensure_loaded (data->gles3,
+                            (gpointer *) &table->glEGLImageTargetTexture2DOES,
+                            "glEGLImageTargetTexture2DOES");
+  table->glEGLImageTargetTexture2DOES (GL_TEXTURE_EXTERNAL_OES,
+                                       data->egl_image);
+
+  return meta_gles3_validate (data->gles3, error);
+}
+
+static void
+nv12_ext_oes_free (gpointer user_data)
+{
+  Nv12ExtOesAllocData *data = user_data;
+
+  meta_egl_destroy_image (data->egl, data->egl_display,
+                          data->egl_image, NULL);
+  g_free (data);
+}
+
+/* Mali blobs reject the per-plane GR88 chroma import (EGL_BAD_MATCH)
+ * and single-plane R8 imports lose the interleaved chroma layout.
+ * Import the whole NV12 buffer as one external-OES EGL image instead:
+ * the blob converts BT.601 YUV to RGB while sampling. The attribute
+ * list mirrors meta_egl_create_dmabuf_image (whose per-plane imports
+ * are proven on this blob): width/height, the DRM fourcc, then the
+ * per-plane description and the color hints; the fourcc is mandatory
+ * - without it the blob answers EGL_BAD_MATCH. The color space is
+ * fixed to BT.601 (the only hint value the blob accepts) and the
+ * range to narrow/limited, matching decoder output. */
+static gboolean
+realize_nv12_ext_oes (MetaWaylandBuffer  *buffer,
+                      CoglContext        *cogl_context,
+                      MetaEgl            *egl,
+                      EGLDisplay          egl_display,
+                      GError            **error)
+{
+  MetaContext *context =
+    meta_wayland_compositor_get_context (buffer->compositor);
+  MetaBackend *backend = meta_context_get_backend (context);
+  MetaRenderer *renderer = meta_backend_get_renderer (backend);
+  MetaRendererNative *renderer_native = META_RENDERER_NATIVE (renderer);
+  MetaWaylandDmaBufBuffer *dma_buf = buffer->dma_buf.dma_buf;
+  Nv12ExtOesAllocData *alloc_data;
+  MetaGles3 *gles3 = meta_renderer_native_get_gles3 (renderer_native);
+  CoglTexture *texture;
+  EGLImageKHR egl_image;
+  EGLint attribs[26];
+  int n_planes, i;
+
+  for (n_planes = 0; n_planes < META_WAYLAND_DMA_BUF_MAX_FDS; n_planes++)
+    {
+      if (dma_buf->fds[n_planes] < 0)
+        break;
+    }
+  if (n_planes < 1 || n_planes > 2)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "NV12 buffer has %d planes, expected 1 or 2", n_planes);
+      return FALSE;
+    }
+
+  i = 0;
+  attribs[i++] = EGL_WIDTH;
+  attribs[i++] = dma_buf->width;
+  attribs[i++] = EGL_HEIGHT;
+  attribs[i++] = dma_buf->height;
+  attribs[i++] = EGL_LINUX_DRM_FOURCC_EXT;
+  attribs[i++] = dma_buf->drm_format;
+  attribs[i++] = EGL_IMAGE_PRESERVED_KHR;
+  attribs[i++] = EGL_TRUE;
+  for (n_planes = 0; n_planes < 2; n_planes++)
+    {
+      if (dma_buf->fds[n_planes] < 0)
+        break;
+      /* FD/OFFSET/PITCH are a stride-3 enum family
+       * (PLANE0_FD=0x3272 .. PLANE1_FD=0x3275); a plain +n stride
+       * landed plane 1's fd on PLANE0_OFFSET, which made every 2-fd
+       * whole-buffer import fail on the blob. */
+      attribs[i++] = EGL_DMA_BUF_PLANE0_FD_EXT + 3 * n_planes;
+      attribs[i++] = dma_buf->fds[n_planes];
+      attribs[i++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT + 3 * n_planes;
+      attribs[i++] = dma_buf->offsets[n_planes];
+      attribs[i++] = EGL_DMA_BUF_PLANE0_PITCH_EXT + 3 * n_planes;
+      attribs[i++] = dma_buf->strides[n_planes];
+    }
+  attribs[i++] = EGL_YUV_COLOR_SPACE_HINT_EXT;
+  attribs[i++] = EGL_ITU_REC601_EXT;
+  attribs[i++] = EGL_SAMPLE_RANGE_HINT_EXT;
+  attribs[i++] = EGL_YUV_NARROW_RANGE_EXT;
+  attribs[i++] = EGL_NONE;
+
+  alloc_data = g_new0 (Nv12ExtOesAllocData, 1);
+  alloc_data->egl = egl;
+  alloc_data->gles3 = gles3;
+  alloc_data->egl_display = egl_display;
+
+  egl_image = meta_egl_create_image (egl, egl_display, EGL_NO_CONTEXT,
+                                     EGL_LINUX_DMA_BUF_EXT,
+                                     (EGLClientBuffer) NULL, attribs,
+                                     error);
+  if (egl_image == EGL_NO_IMAGE_KHR)
+    {
+      g_free (alloc_data);
+      return FALSE;
+    }
+  alloc_data->egl_image = egl_image;
+
+  texture = cogl_texture_2d_new_from_egl_image_external (cogl_context,
+                                                         dma_buf->width,
+                                                         dma_buf->height,
+                                                         nv12_ext_oes_allocate,
+                                                         alloc_data,
+                                                         nv12_ext_oes_free,
+                                                         error);
+  if (!texture)
+    {
+      nv12_ext_oes_free (alloc_data);
+      return FALSE;
+    }
+
+  if (!cogl_texture_allocate (texture, error))
+    {
+      g_object_unref (texture);
+      return FALSE;
+    }
+
+  {
+    CoglTexture **textures = g_new (CoglTexture *, 1);
+    textures[0] = texture;
+    buffer->dma_buf.texture =
+      meta_multi_texture_new (META_MULTI_TEXTURE_FORMAT_NV12_EXT_OES,
+                              textures, 1);
+  }
+  buffer->is_y_inverted = dma_buf->is_y_inverted;
+
+  return TRUE;
+}
+
 static gboolean
 meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
                                       GError            **error)
@@ -492,7 +658,17 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
                                                     &dma_buf->drm_modifier,
                                                     error);
           if (egl_image == EGL_NO_IMAGE_KHR)
-            return FALSE;
+            {
+              /* Mali blobs reject per-plane YUV imports outright;
+               * fall back to whole-buffer external-OES compositing. */
+              if (multi_format == META_MULTI_TEXTURE_FORMAT_NV12)
+                {
+                  g_clear_error (error);
+                  return realize_nv12_ext_oes (buffer, cogl_context,
+                                               egl, egl_display, error);
+                }
+              return FALSE;
+            }
 
           flags = COGL_EGL_IMAGE_FLAG_NO_GET_DATA;
           cogl_texture = cogl_texture_2d_new_from_egl_image (cogl_context,
@@ -506,7 +682,17 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
           meta_egl_destroy_image (egl, egl_display, egl_image, NULL);
 
           if (!cogl_texture)
-            return FALSE;
+            {
+              /* Mali blobs reject the per-plane GR88 chroma import;
+               * fall back to whole-buffer external-OES compositing. */
+              if (multi_format == META_MULTI_TEXTURE_FORMAT_NV12)
+                {
+                  g_clear_error (error);
+                  return realize_nv12_ext_oes (buffer, cogl_context,
+                                               egl, egl_display, error);
+                }
+              return FALSE;
+            }
 
           g_ptr_array_add (planes, cogl_texture);
         }

@@ -371,12 +371,14 @@ static gboolean
 add_layer_declaration_cb (CoglPipelineLayer *layer,
                           void *user_data)
 {
-  CoglPipelineVertendShaderState *shader_state = user_data;
-
-  g_string_append_printf (shader_state->header,
-                          "uniform sampler2D cogl_sampler%i;\n",
-                          layer->index);
-
+  /* Sampler uniforms are intentionally NOT declared in the vertex
+   * shader: mutter never samples textures in vertex shaders, and a
+   * "uniform sampler2D" declaration here conflicts with the
+   * "uniform samplerExternalOES" the fragment shader uses for
+   * external-OES textures (GLSL link error on Mali blobs). Weston's
+   * gl-renderer declares samplers fragment-only for the same
+   * reason. The callback stays referenced so the layer iteration
+   * structure is unchanged. */
   return TRUE;
 }
 
@@ -384,9 +386,6 @@ static void
 add_layer_declarations (CoglPipeline *pipeline,
                         CoglPipelineVertendShaderState *shader_state)
 {
-  /* We always emit sampler uniforms in case there will be custom
-   * layer snippets that want to sample arbitrary layers. */
-
   _cogl_pipeline_foreach_layer_internal (pipeline,
                                          add_layer_declaration_cb,
                                          shader_state);

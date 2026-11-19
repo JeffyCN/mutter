@@ -48,6 +48,11 @@ typedef enum _MetaMultiTextureFormat
   META_MULTI_TEXTURE_FORMAT_NV12,
   META_MULTI_TEXTURE_FORMAT_P010,
   META_MULTI_TEXTURE_FORMAT_YUV420,
+  /* NV12 sampled through GL_TEXTURE_EXTERNAL_OES: the whole YUV
+   * buffer is imported as a single EGL image and the GPU converts
+   * colors at sample time (Mali blobs reject per-plane GR88 chroma
+   * imports). Appended last to keep existing enum values stable. */
+  META_MULTI_TEXTURE_FORMAT_NV12_EXT_OES,
 } MetaMultiTextureFormat;
 
 G_END_DECLS

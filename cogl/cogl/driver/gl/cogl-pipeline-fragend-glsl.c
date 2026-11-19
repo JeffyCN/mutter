@@ -38,6 +38,10 @@
 
 #include "cogl/cogl-context-private.h"
 #include "cogl/cogl-pipeline-private.h"
+#include "cogl/cogl-texture-2d-private.h"
+#ifndef GL_TEXTURE_EXTERNAL_OES
+#define GL_TEXTURE_EXTERNAL_OES 0x8D65
+#endif
 #include "cogl/cogl-pipeline-layer-private.h"
 #include "cogl/cogl-blend-string.h"
 #include "cogl/cogl-snippet-private.h"
@@ -247,6 +251,22 @@ has_replace_hook (CoglPipelineLayer *layer,
   return FALSE;
 }
 
+/* Layers whose texture lives on GL_TEXTURE_EXTERNAL_OES must be
+ * sampled through samplerExternalOES; a sampler2D uniform bound to an
+ * external texture is undefined and renders black on Mali blobs. */
+static const char *
+layer_sampler_type (CoglPipelineLayer *layer)
+{
+  CoglTexture *tex;
+
+  tex = _cogl_pipeline_layer_get_texture_real (layer);
+  if (tex && COGL_IS_TEXTURE_2D (tex) &&
+      COGL_TEXTURE_2D (tex)->gl_target == GL_TEXTURE_EXTERNAL_OES)
+    return "samplerExternalOES";
+
+  return "sampler2D";
+}
+
 static gboolean
 add_layer_declaration_cb (CoglPipelineLayer *layer,
                           void *user_data)
@@ -254,7 +274,8 @@ add_layer_declaration_cb (CoglPipelineLayer *layer,
   CoglPipelineFragendShaderState *shader_state = user_data;
 
   g_string_append_printf (shader_state->header,
-                          "uniform sampler2D cogl_sampler%i;\n",
+                          "uniform %s cogl_sampler%i;\n",
+                          layer_sampler_type (layer),
                           layer->index);
 
   return TRUE;
@@ -457,11 +478,12 @@ ensure_texture_lookup_generated (CoglPipelineFragendShaderState *shader_state,
     {
       g_string_append_printf (shader_state->header,
                               "vec4\n"
-                              "cogl_real_texture_lookup%i (sampler2D tex,\n"
+                              "cogl_real_texture_lookup%i (%s tex,\n"
                               "                            vec4 coords)\n"
                               "{\n"
                               "  return ",
-                              layer->index);
+                              layer->index,
+                              layer_sampler_type (layer));
 
       if (G_UNLIKELY (COGL_DEBUG_ENABLED (COGL_DEBUG_DISABLE_TEXTURING)))
         g_string_append (shader_state->header,
@@ -487,7 +509,8 @@ ensure_texture_lookup_generated (CoglPipelineFragendShaderState *shader_state,
   snippet_data.return_variable = "cogl_texel";
   snippet_data.arguments = "cogl_sampler, cogl_tex_coord";
   snippet_data.argument_declarations =
-    g_strdup ("sampler2D cogl_sampler, vec4 cogl_tex_coord");
+    g_strdup_printf ("%s cogl_sampler, vec4 cogl_tex_coord",
+                     layer_sampler_type (layer));
   snippet_data.source_buf = shader_state->header;
 
   _cogl_pipeline_snippet_generate_code (&snippet_data);

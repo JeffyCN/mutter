@@ -80,6 +80,13 @@ typedef struct _MetaMultiTextureFormatFullInfo
 
 /* NOTE: The actual enum values are used as the index, so you don't need to
  * loop over the table */
+/* Passthrough: the whole NV12 buffer was imported as one external
+ * OES EGL image and the GPU converts colors while sampling (the
+ * color space travels with the import as EGL hints). */
+static const char nv12_ext_oes_shader[] =
+  "cogl_color_out = vec4 (texture2D (cogl_sampler0, "
+  "cogl_tex_coord0_in.st).rgb, cogl_color_in.a);\n";
+
 static MetaMultiTextureFormatFullInfo multi_format_table[] = {
   /* Invalid */
   [META_MULTI_TEXTURE_FORMAT_INVALID] = {},
@@ -145,6 +152,21 @@ static MetaMultiTextureFormatFullInfo multi_format_table[] = {
       .plane_indices = { 0, 1, 2 },
       .hsub = { 1, 2, 2 },
       .vsub = { 1, 2, 2 },
+    },
+  },
+
+  /* NV12 through GL_TEXTURE_EXTERNAL_OES (single plane): hardware
+   * YUV->RGB conversion at sample time. */
+  [META_MULTI_TEXTURE_FORMAT_NV12_EXT_OES] = {
+    .name = "NV12_EXT_OES",
+    .rgb_shader = nv12_ext_oes_shader,
+    .snippet_once = G_ONCE_INIT,
+    .info = {
+      .n_planes = 1,
+      .subformats = { COGL_PIXEL_FORMAT_ANY },
+      .plane_indices = { 0 },
+      .hsub = { 1 },
+      .vsub = { 1 },
     },
   },
 };
