@@ -1021,7 +1021,8 @@ meta_wayland_surface_commit (MetaWaylandSurface *surface)
           return;
         }
 
-      pending->texture = g_object_ref (surface->committed_state.texture);
+      if (surface->committed_state.texture)
+        pending->texture = g_object_ref (surface->committed_state.texture);
 
       if (release_point)
         g_ptr_array_add (buffer->release_points, g_object_ref (release_point));
@@ -2385,8 +2386,11 @@ meta_wayland_surface_get_buffer_width (MetaWaylandSurface *surface)
 {
   MetaWaylandBuffer *buffer = meta_wayland_surface_get_buffer (surface);
 
-  if (buffer)
+  if (buffer && surface->applied_state.texture &&
+      !meta_wayland_dma_buf_buffer_is_textureless (buffer))
     return meta_multi_texture_get_width (surface->applied_state.texture);
+  else if (buffer)
+    return meta_wayland_dma_buf_buffer_get_width (buffer);
   else
     return 0;
 }
@@ -2396,8 +2400,11 @@ meta_wayland_surface_get_buffer_height (MetaWaylandSurface *surface)
 {
   MetaWaylandBuffer *buffer = meta_wayland_surface_get_buffer (surface);
 
-  if (buffer)
+  if (buffer && surface->applied_state.texture &&
+      !meta_wayland_dma_buf_buffer_is_textureless (buffer))
     return meta_multi_texture_get_height (surface->applied_state.texture);
+  else if (buffer)
+    return meta_wayland_dma_buf_buffer_get_height (buffer);
   else
     return 0;
 }

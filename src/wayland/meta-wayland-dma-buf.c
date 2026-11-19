@@ -46,6 +46,7 @@
 #include <unistd.h>
 
 #include "backends/meta-backend-private.h"
+#include "backends/meta-renderer.h"
 #include "backends/meta-egl-ext.h"
 #include "backends/meta-egl.h"
 #include "backends/meta-gles3-table.h"
@@ -56,6 +57,10 @@
 #include "cogl/cogl/cogl-texture-2d.h"
 #include <fcntl.h>
 #include <gbm.h>
+#include <xf86drm.h>
+
+#include "backends/native/meta-crtc-kms.h"
+#include "backends/meta-renderer-view.h"
 #include <unistd.h>
 
 #ifndef GL_TEXTURE_EXTERNAL_OES
@@ -143,6 +148,8 @@ struct _MetaWaylandDmaBufManager
 struct _MetaWaylandDmaBufBuffer
 {
   GObject parent;
+
+  gboolean import_failed;
 
   MetaWaylandDmaBufManager *manager;
 
@@ -421,8 +428,12 @@ nv12_ext_oes_free (gpointer user_data)
  * are proven on this blob): width/height, the DRM fourcc, then the
  * per-plane description and the color hints; the fourcc is mandatory
  * - without it the blob answers EGL_BAD_MATCH. The color space is
- * fixed to BT.601 (the only hint value the blob accepts) and the
- * range to narrow/limited, matching decoder output. */
+ * fixed to BT.601 and the range to narrow/limited, matching decoder
+ * output. Besides NV12
+ * this importer also serves NV15 (compact 10-bit 4:2:0, recipe
+ * proven by libv4l-rkmpp on this blob) and the YU08/YU10 AFBC
+ * pseudo-formats (single plane, modifier passed through; the Mali
+ * texture unit decompresses AFBC in hardware). */
 static gboolean
 realize_nv12_ext_oes (MetaWaylandBuffer  *buffer,
                       CoglContext        *cogl_context,
@@ -533,8 +544,102 @@ realize_nv12_ext_oes (MetaWaylandBuffer  *buffer,
 }
 
 static gboolean
+dma_buf_realize_texture_inner (MetaWaylandBuffer  *buffer,
+                               GError            **error);
+
+static gboolean
 meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
                                       GError            **error)
+{
+  gboolean ok;
+
+  /* Zero-copy mode: skip GL import entirely. Buffers stay textureless
+   * and reach the screen exclusively through direct scanout; windowed
+   * YUV surfaces show the placeholder instead. For video-wall style
+   * deployments where scanout beats compositing. */
+  if (g_getenv ("MUTTER_DMABUF_NO_GL_IMPORT"))
+    {
+      MetaWaylandDmaBufBuffer *dma_buf = buffer->dma_buf.dma_buf;
+      MetaContext *context =
+        meta_wayland_compositor_get_context (dma_buf->manager->compositor);
+      MetaBackend *backend = meta_context_get_backend (context);
+      ClutterBackend *clutter_backend =
+        meta_backend_get_clutter_backend (backend);
+      CoglContext *cogl_context =
+        clutter_backend_get_cogl_context (clutter_backend);
+      static const uint8_t black[4] = { 0, 0, 0, 255 };
+      CoglBitmap *bitmap;
+      CoglTexture *tex;
+
+      dma_buf->import_failed = TRUE;
+
+      /* Same placeholder as the import-failure path below: without
+       * content the surface stops receiving frame callbacks and the
+       * client starves, which also starves the direct-scanout retry
+       * loop. */
+      bitmap = cogl_bitmap_new_for_data (cogl_context, 1, 1,
+                                         COGL_PIXEL_FORMAT_BGRA_8888_PRE,
+                                         4, (uint8_t *) black);
+      tex = cogl_texture_2d_new_from_bitmap (bitmap);
+      g_object_unref (bitmap);
+      if (tex)
+        {
+          CoglTexture **planes = g_new (CoglTexture *, 1);
+          planes[0] = tex;
+          g_clear_object (&buffer->dma_buf.texture);
+          buffer->dma_buf.texture =
+            meta_multi_texture_new (META_MULTI_TEXTURE_FORMAT_SIMPLE,
+                                    planes, 1);
+        }
+      return TRUE;
+    }
+
+  ok = dma_buf_realize_texture_inner (buffer, error);
+
+  if (!ok)
+    {
+      MetaWaylandDmaBufBuffer *dma_buf = buffer->dma_buf.dma_buf;
+      MetaContext *context =
+        meta_wayland_compositor_get_context (dma_buf->manager->compositor);
+      MetaBackend *backend = meta_context_get_backend (context);
+      ClutterBackend *clutter_backend =
+        meta_backend_get_clutter_backend (backend);
+      CoglContext *cogl_context =
+        clutter_backend_get_cogl_context (clutter_backend);
+      static const uint8_t black[4] = { 0, 0, 0, 255 };
+      CoglBitmap *bitmap;
+      CoglTexture *tex;
+
+      dma_buf->import_failed = TRUE;
+
+      /* Placeholder 1x1 black texture: keeps the surface contentful so
+       * frame callbacks keep flowing and the direct-scanout attempt is
+       * retried every frame. Without it mutter withholds presentation
+       * for the contentless surface and the client starves. The
+       * scanout path displays the real buffer; the GL fallback shows
+       * this placeholder (scaled by the viewport). */
+      bitmap = cogl_bitmap_new_for_data (cogl_context, 1, 1,
+                                         COGL_PIXEL_FORMAT_BGRA_8888_PRE,
+                                         4, (uint8_t *) black);
+      tex = cogl_texture_2d_new_from_bitmap (bitmap);
+      g_object_unref (bitmap);
+      if (tex)
+        {
+          CoglTexture **planes = g_new (CoglTexture *, 1);
+          planes[0] = tex;
+          g_clear_object (&buffer->dma_buf.texture);
+          buffer->dma_buf.texture =
+            meta_multi_texture_new (META_MULTI_TEXTURE_FORMAT_SIMPLE,
+                                    planes, 1);
+        }
+    }
+
+  return ok;
+}
+
+static gboolean
+dma_buf_realize_texture_inner (MetaWaylandBuffer  *buffer,
+                               GError            **error)
 {
   MetaContext *context =
     meta_wayland_compositor_get_context (buffer->compositor);
@@ -549,7 +654,8 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
   const MetaFormatInfo *format_info;
   MetaDrmFormatBuf format_buf;
 
-  if (buffer->dma_buf.texture)
+  if (buffer->dma_buf.texture ||
+      (buffer->dma_buf.dma_buf && buffer->dma_buf.dma_buf->import_failed))
     return TRUE;
 
   format_info = meta_format_info_from_drm_format (dma_buf->drm_format);
@@ -713,6 +819,30 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
 }
 
 gboolean
+meta_wayland_dma_buf_buffer_is_textureless (MetaWaylandBuffer *buffer)
+{
+  MetaWaylandDmaBufBuffer *dma_buf = meta_wayland_dma_buf_from_buffer (buffer);
+
+  return dma_buf && dma_buf->import_failed;
+}
+
+int
+meta_wayland_dma_buf_buffer_get_width (MetaWaylandBuffer *buffer)
+{
+  MetaWaylandDmaBufBuffer *dma_buf = meta_wayland_dma_buf_from_buffer (buffer);
+
+  return dma_buf ? dma_buf->width : 0;
+}
+
+int
+meta_wayland_dma_buf_buffer_get_height (MetaWaylandBuffer *buffer)
+{
+  MetaWaylandDmaBufBuffer *dma_buf = meta_wayland_dma_buf_from_buffer (buffer);
+
+  return dma_buf ? dma_buf->height : 0;
+}
+
+gboolean
 meta_wayland_dma_buf_buffer_attach (MetaWaylandBuffer  *buffer,
                                     MetaMultiTexture  **texture,
                                     GError            **error)
@@ -721,7 +851,9 @@ meta_wayland_dma_buf_buffer_attach (MetaWaylandBuffer  *buffer,
     return FALSE;
 
   g_clear_object (texture);
-  *texture = g_object_ref (buffer->dma_buf.texture);
+  *texture = buffer->dma_buf.texture
+    ? g_object_ref (buffer->dma_buf.texture)
+    : NULL;
   return TRUE;
 }
 
@@ -879,22 +1011,22 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandBuffer     *buffer,
   crtc_kms = META_CRTC_KMS (crtc);
 
   format_info = meta_format_info_from_drm_format (dma_buf->drm_format);
-  g_assert (format_info);
 
-  if (format_info->opaque_substitute != DRM_FORMAT_INVALID &&
+  /* Exotic scanout formats (e.g. Rockchip NV15/NV20) have no entry in
+   * the format-info table: display them in their native format,
+   * without opaque-substitute logic. */
+  drm_format = dma_buf->drm_format;
+  if (format_info &&
+      format_info->opaque_substitute != DRM_FORMAT_INVALID &&
       crtc_supports_modifier (crtc_kms,
                               format_info->opaque_substitute,
                               dma_buf->drm_modifier))
     {
       drm_format = format_info->opaque_substitute;
     }
-  else if (crtc_supports_modifier (crtc_kms,
-                                   dma_buf->drm_format,
-                                   dma_buf->drm_modifier))
-    {
-      drm_format = dma_buf->drm_format;
-    }
-  else
+  else if (!crtc_supports_modifier (crtc_kms,
+                                    dma_buf->drm_format,
+                                    dma_buf->drm_modifier))
     {
       meta_topic (META_DEBUG_RENDER,
                   "DRM format 0x%x (0x%lx) not supported by primary plane",
@@ -1430,21 +1562,35 @@ buffer_params_create_common (struct wl_client   *client,
   meta_wayland_buffer_realize (buffer);
   if (!meta_wayland_dma_buf_realize_texture (buffer, &error))
     {
-      if (buffer_id == 0)
+      /* EGL import failed. Blobs without YUV import support reject
+       * every YUV format, but the buffer is still fully usable for
+       * direct scanout, which imports through gbm and never touches
+       * EGL. Keep dma-buf buffers alive textureless: a fullscreen
+       * opaque surface (the gst waylandsink architecture: opaque
+       * black toplevel + video subsurface) is then scanned out
+       * directly - zero copy. */
+      if (buffer->type != META_WAYLAND_BUFFER_TYPE_DMA_BUF)
         {
-          zwp_linux_buffer_params_v1_send_failed (params_resource);
-        }
-      else
-        {
-          wl_resource_post_error (params_resource,
-                                  ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER,
-                                  "failed to import supplied dmabufs: %s",
-                                  error ? error->message : "unknown error");
+          if (buffer_id == 0)
+            {
+              zwp_linux_buffer_params_v1_send_failed (params_resource);
+            }
+          else
+            {
+              wl_resource_post_error (params_resource,
+                                      ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER,
+                                      "failed to import supplied dmabufs: %s",
+                                      error ? error->message : "unknown error");
+            }
+
+          /* will unref the MetaWaylandBuffer */
+          wl_resource_destroy (buffer->resource);
+          return;
         }
 
-        /* will unref the MetaWaylandBuffer */
-        wl_resource_destroy (buffer->resource);
-        return;
+      g_warning_once ("dma-buf: EGL import failed; keeping buffer "
+                      "textureless for direct scanout");
+      g_clear_error (&error);
     }
 
     /* If buffer_id is 0, we are using the non-immediate interface, so
@@ -1633,7 +1779,11 @@ ensure_scanout_tranche (MetaWaylandDmaBufSurfaceFeedback *surface_feedback,
               const MetaFormatInfo *format_info;
 
               format_info = meta_format_info_from_drm_format (format.drm_format);
-              g_assert (format_info);
+              if (!format_info)
+                {
+                  /* exotic scanout formats have no opaque substitute */
+                  continue;
+                }
 
               if (format_info->opaque_substitute == DRM_FORMAT_INVALID ||
                   !crtc_supports_modifier (crtc_kms,
@@ -2150,19 +2300,64 @@ filter_formats_by_import_capability (MetaWaylandDmaBufManager  *dma_buf_manager,
       return;
     }
 
+  GHashTable *scanout_formats;
+  uint32_t fi;
+
+  /* Formats the display hardware can scan out survive the probe even
+   * when EGL import fails: direct scanout reaches the plane through
+   * gbm/drm handles and never touches the GL import path. Dropping
+   * them here would keep clients from ever negotiating 10-bit or
+   * other scanout-only routes. The plane resources live on the KMS
+   * (card) device; the probe fd may be a render node, where the
+   * enumeration returns nothing. */
+  scanout_formats = g_hash_table_new (g_direct_hash, g_direct_equal);
+#ifdef HAVE_NATIVE_BACKEND
+  {
+    MetaContext *context =
+      meta_wayland_compositor_get_context (dma_buf_manager->compositor);
+    MetaBackend *backend = meta_context_get_backend (context);
+    MetaRenderer *renderer = meta_backend_get_renderer (backend);
+    GList *l;
+
+    for (l = meta_renderer_get_views (renderer); l; l = l->next)
+      {
+        MetaCrtc *crtc = meta_renderer_view_get_crtc (META_RENDERER_VIEW (l->data));
+        MetaCrtcKms *crtc_kms;
+        MetaKmsPlane *kms_plane;
+        GArray *plane_formats;
+
+        if (!crtc || !META_IS_CRTC_KMS (crtc))
+          continue;
+        crtc_kms = META_CRTC_KMS (crtc);
+        kms_plane = meta_crtc_kms_get_assigned_primary_plane (crtc_kms);
+        if (!kms_plane)
+          continue;
+        plane_formats = meta_kms_plane_copy_drm_format_list (kms_plane);
+        for (fi = 0; fi < plane_formats->len; fi++)
+          g_hash_table_add (scanout_formats,
+                            GUINT_TO_POINTER (g_array_index (plane_formats,
+                                                             uint32_t, fi)));
+        g_array_unref (plane_formats);
+      }
+  }
+#endif
+
   for (i = 0; i < formats->len;)
     {
       MetaWaylandDmaBufFormat *fmt =
         &g_array_index (formats, MetaWaylandDmaBufFormat, i);
 
       if (!dmabuf_format_import_probe (egl, egl_display, gbm,
-                                       fmt->drm_format))
+                                       fmt->drm_format) &&
+          !g_hash_table_contains (scanout_formats,
+                                  GUINT_TO_POINTER (fmt->drm_format)))
         {
           g_array_remove_index (formats, i);
           continue;
         }
       i++;
     }
+
 
   gbm_device_destroy (gbm);
   close (fd);

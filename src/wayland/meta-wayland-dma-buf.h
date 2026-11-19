@@ -55,6 +55,10 @@ meta_wayland_dma_buf_fds_for_wayland_buffer (MetaWaylandBuffer *buffer);
 MetaWaylandDmaBufBuffer *
 meta_wayland_dma_buf_from_buffer (MetaWaylandBuffer *buffer);
 
+gboolean meta_wayland_dma_buf_buffer_is_textureless (MetaWaylandBuffer *buffer);
+int meta_wayland_dma_buf_buffer_get_width (MetaWaylandBuffer *buffer);
+int meta_wayland_dma_buf_buffer_get_height (MetaWaylandBuffer *buffer);
+
 typedef void (*MetaWaylandDmaBufSourceDispatch) (MetaWaylandBuffer *buffer,
                                                  gpointer           user_data);
 

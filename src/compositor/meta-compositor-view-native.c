@@ -36,6 +36,7 @@
 #ifdef HAVE_WAYLAND
 #include "compositor/meta-surface-actor-wayland.h"
 #include "wayland/meta-wayland-surface-private.h"
+#include "wayland/meta-wayland-dma-buf.h"
 #endif /* HAVE_WAYLAND */
 
 static void update_frame_sync_surface (MetaCompositorViewNative *view_native,
@@ -162,6 +163,7 @@ find_scanout_candidate (MetaCompositorView  *compositor_view,
   ClutterColorState *output_color_state;
   ClutterColorState *surface_color_state;
   MetaWaylandSurface *surface;
+  MetaWaylandBuffer *buffer;
 
   if (meta_get_debug_paint_flags () & META_DEBUG_PAINT_DISABLE_DIRECT_SCANOUT)
     return FALSE;
@@ -290,31 +292,40 @@ find_scanout_candidate (MetaCompositorView  *compositor_view,
       return FALSE;
     }
 
-  output_color_state =
-    clutter_stage_view_get_output_color_state (CLUTTER_STAGE_VIEW (view));
-  surface_color_state =
-    clutter_actor_get_color_state (CLUTTER_ACTOR (surface_actor));
-  if (!clutter_color_state_equals (output_color_state, surface_color_state))
-    {
-      meta_topic (META_DEBUG_RENDER,
-                  "No direct scanout candidate: "
-                  "surface color state doesn't match the outputs");
-      return FALSE;
-    }
-
-  if (meta_surface_actor_is_effectively_obscured (surface_actor))
-    {
-      meta_topic (META_DEBUG_RENDER,
-                  "No direct scanout candidate: surface-actor is obscured");
-      return FALSE;
-    }
-
   surface_actor_wayland = META_SURFACE_ACTOR_WAYLAND (surface_actor);
   surface = meta_surface_actor_wayland_get_surface (surface_actor_wayland);
   if (!surface)
     {
       meta_topic (META_DEBUG_RENDER,
                   "No direct scanout candidate: no surface");
+      return FALSE;
+    }
+
+  /* Textureless buffers bypass GL CSC entirely: the KMS plane CSC
+   * governs their colors. Do not let color-state matching block
+   * their scanout; a client advertising a color state would
+   * otherwise fall back to compositing a buffer that cannot be
+   * composited. */
+  buffer = meta_wayland_surface_get_buffer (surface);
+  if (!buffer || !meta_wayland_dma_buf_buffer_is_textureless (buffer))
+    {
+      output_color_state =
+        clutter_stage_view_get_output_color_state (CLUTTER_STAGE_VIEW (view));
+      surface_color_state =
+        clutter_actor_get_color_state (CLUTTER_ACTOR (surface_actor));
+      if (!clutter_color_state_equals (output_color_state, surface_color_state))
+        {
+          meta_topic (META_DEBUG_RENDER,
+                      "No direct scanout candidate: "
+                      "surface color state doesn't match the outputs");
+          return FALSE;
+        }
+    }
+
+  if (meta_surface_actor_is_effectively_obscured (surface_actor))
+    {
+      meta_topic (META_DEBUG_RENDER,
+                  "No direct scanout candidate: surface-actor is obscured");
       return FALSE;
     }
 
