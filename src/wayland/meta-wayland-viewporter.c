@@ -244,6 +244,13 @@ wp_viewporter_bind (struct wl_client *client,
 void
 meta_wayland_init_viewporter (MetaWaylandCompositor *compositor)
 {
+
+  /* Debug escape hatch: viewporter global disabled */
+  if (g_getenv ("MUTTER_NO_VIEWPORTER"))
+    {
+      g_message ("viewporter global disabled");
+      return;
+    }
   if (wl_global_create (compositor->wayland_display,
                         &wp_viewporter_interface,
                         META_WP_VIEWPORTER_VERSION,

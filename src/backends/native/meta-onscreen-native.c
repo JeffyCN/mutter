@@ -501,30 +501,59 @@ apply_transform (MetaCrtcKms            *crtc_kms,
                                       hw_transform);
 }
 
+/* Video-wall / broadcast deployments often carry BT.601 or full-range
+ * content; the plane CSC default (BT.709 / limited) then shifts colors
+ * on directly scanned out YUV surfaces. Select the plane encoding and
+ * range without waiting for colorimetry plumbing through the buffer
+ * stack. */
+static MetaKmsPlaneYCbCrColorEncoding
+get_scanout_color_encoding (void)
+{
+  const char *env = g_getenv ("MUTTER_SCANOUT_COLOR_ENCODING");
+
+  if (g_strcmp0 (env, "bt601") == 0)
+    return META_KMS_PLANE_YCBCR_COLOR_ENCODING_BT601;
+
+  return META_KMS_PLANE_YCBCR_COLOR_ENCODING_BT709;
+}
+
+static MetaKmsPlaneYCbCrColorRange
+get_scanout_color_range (void)
+{
+  const char *env = g_getenv ("MUTTER_SCANOUT_COLOR_RANGE");
+
+  if (g_strcmp0 (env, "full") == 0)
+    return META_KMS_PLANE_YCBCR_COLOR_RANGE_FULL;
+
+  return META_KMS_PLANE_YCBCR_COLOR_RANGE_LIMITED;
+}
+
 static void
 apply_color_encoding (MetaKmsPlaneAssignment *kms_plane_assignment,
                       MetaKmsPlane           *kms_plane)
 {
-  if (!meta_kms_plane_is_color_encoding_handled (kms_plane,
-                                                 META_KMS_PLANE_YCBCR_COLOR_ENCODING_BT709))
+  MetaKmsPlaneYCbCrColorEncoding encoding = get_scanout_color_encoding ();
+
+  if (!meta_kms_plane_is_color_encoding_handled (kms_plane, encoding))
     return;
 
   meta_kms_plane_update_set_color_encoding (kms_plane,
                                             kms_plane_assignment,
-                                            META_KMS_PLANE_YCBCR_COLOR_ENCODING_BT709);
+                                            encoding);
 }
 
 static void
 apply_color_range (MetaKmsPlaneAssignment *kms_plane_assignment,
                    MetaKmsPlane           *kms_plane)
 {
-  if (!meta_kms_plane_is_color_range_handled (kms_plane,
-                                              META_KMS_PLANE_YCBCR_COLOR_RANGE_LIMITED))
+  MetaKmsPlaneYCbCrColorRange range = get_scanout_color_range ();
+
+  if (!meta_kms_plane_is_color_range_handled (kms_plane, range))
     return;
 
   meta_kms_plane_update_set_color_range (kms_plane,
                                          kms_plane_assignment,
-                                         META_KMS_PLANE_YCBCR_COLOR_RANGE_LIMITED);
+                                         range);
 }
 
 static MetaKmsPlaneAssignment *

@@ -1607,6 +1607,13 @@ meta_wayland_init_color_management (MetaWaylandCompositor *compositor)
 {
   g_autoptr (MetaWaylandColorManager) color_manager = NULL;
 
+  /* Debug escape hatch: color-management global disabled */
+  if (g_getenv ("MUTTER_NO_COLOR_MANAGER"))
+    {
+      g_message ("color-management global disabled");
+      return;
+    }
+
   color_manager = meta_wayland_color_manager_new (compositor);
 
   if (wl_global_create (compositor->wayland_display,

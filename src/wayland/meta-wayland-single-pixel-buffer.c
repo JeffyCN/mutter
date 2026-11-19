@@ -270,6 +270,13 @@ meta_wayland_single_pixel_buffer_is_opaque_black (MetaWaylandSinglePixelBuffer *
 void
 meta_wayland_init_single_pixel_buffer_manager (MetaWaylandCompositor *compositor)
 {
+
+  /* Debug escape hatch: single-pixel-buffer global disabled */
+  if (g_getenv ("MUTTER_NO_SINGLE_PIXEL"))
+    {
+      g_message ("single-pixel-buffer global disabled");
+      return;
+    }
   if (!wl_global_create (compositor->wayland_display,
                          &wp_single_pixel_buffer_manager_v1_interface,
                          META_WP_SINGLE_PIXEL_BUFFER_V1_VERSION,

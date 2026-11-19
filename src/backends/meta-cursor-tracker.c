@@ -556,6 +556,12 @@ meta_cursor_tracker_set_pointer_visible (MetaCursorTracker *tracker,
     meta_backend_get_clutter_backend (backend);
   ClutterSeat *seat = clutter_backend_get_default_seat (clutter_backend);
 
+  /* Kiosk / video-wall deployments without a pointing device keep the
+   * software cursor hidden; a permanently visible cursor at (0,0) also
+   * blocks direct scanout of fullscreen video surfaces. */
+  if (visible && g_getenv ("MUTTER_HIDE_CURSOR"))
+    return;
+
   if (visible == priv->is_showing)
     return;
   priv->is_showing = visible;
