@@ -107,6 +107,11 @@ typedef struct _MetaWaylandDmaBufFormat
   uint32_t drm_format;
   uint64_t drm_modifier;
   uint16_t table_index;
+  /* Not GL-importable by this stack: usable for direct scanout only.
+   * Kept out of the default tranche and the v3 modifier events so
+   * clients cannot negotiate pairs the compositor would render as
+   * the black placeholder in windowed mode. */
+  gboolean scanout_only;
 } MetaWaylandDmaBufFormat;
 
 typedef struct _MetaWaylandDmaBufTranche
@@ -427,9 +432,9 @@ nv12_ext_oes_free (gpointer user_data)
  * list mirrors meta_egl_create_dmabuf_image (whose per-plane imports
  * are proven on this blob): width/height, the DRM fourcc, then the
  * per-plane description and the color hints; the fourcc is mandatory
- * - without it the blob answers EGL_BAD_MATCH. The color space is
- * fixed to BT.601 and the range to narrow/limited, matching decoder
- * output. Besides NV12
+ * - without it the blob answers EGL_BAD_MATCH. The color space hint
+ * is per format family (see the switch below) and the range is
+ * narrow/limited, matching decoder output. Besides NV12
  * this importer also serves NV15 (compact 10-bit 4:2:0, recipe
  * proven by libv4l-rkmpp on this blob) and the YU08/YU10 AFBC
  * pseudo-formats (single plane, modifier passed through; the Mali
@@ -451,8 +456,9 @@ realize_nv12_ext_oes (MetaWaylandBuffer  *buffer,
   MetaGles3 *gles3 = meta_renderer_native_get_gles3 (renderer_native);
   CoglTexture *texture;
   EGLImageKHR egl_image;
-  EGLint attribs[26];
+  EGLint attribs[40];
   int n_planes, i;
+  gboolean use_modifier;
 
   for (n_planes = 0; n_planes < META_WAYLAND_DMA_BUF_MAX_FDS; n_planes++)
     {
@@ -465,6 +471,13 @@ realize_nv12_ext_oes (MetaWaylandBuffer  *buffer,
                    "NV12 buffer has %d planes, expected 1 or 2", n_planes);
       return FALSE;
     }
+
+  /* AFBC buffers arrive with a real modifier that must reach the
+   * driver (MPP/weston tag ARM AFBC 16x16+sparse); LINEAR and
+   * DRM_FORMAT_MOD_INVALID stay attribute-less per the EGL contract
+   * the blob enforces. */
+  use_modifier = dma_buf->drm_modifier != DRM_FORMAT_MOD_INVALID &&
+                 dma_buf->drm_modifier != DRM_FORMAT_MOD_LINEAR;
 
   i = 0;
   attribs[i++] = EGL_WIDTH;
@@ -479,21 +492,71 @@ realize_nv12_ext_oes (MetaWaylandBuffer  *buffer,
     {
       if (dma_buf->fds[n_planes] < 0)
         break;
-      /* FD/OFFSET/PITCH are a stride-3 enum family
-       * (PLANE0_FD=0x3272 .. PLANE1_FD=0x3275); a plain +n stride
-       * landed plane 1's fd on PLANE0_OFFSET, which made every 2-fd
-       * whole-buffer import fail on the blob. */
-      attribs[i++] = EGL_DMA_BUF_PLANE0_FD_EXT + 3 * n_planes;
+      /* Named per-plane enums only: the families are NOT uniform
+       * strides (FD/OFFSET/PITCH step 3, MODIFIER_LO/HI step 2), so
+       * any arithmetic stride is one refactor away from the original
+       * +n bug (plane 1's fd landing on PLANE0_OFFSET). */
+      static const EGLint plane_fd[] = {
+        EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE1_FD_EXT,
+        EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE3_FD_EXT,
+      };
+      static const EGLint plane_offset[] = {
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT,
+      };
+      static const EGLint plane_pitch[] = {
+        EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT,
+        EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT,
+      };
+      static const EGLint plane_mod_lo[] = {
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+      };
+      static const EGLint plane_mod_hi[] = {
+        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+        EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+        EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
+        EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
+      };
+
+      attribs[i++] = plane_fd[n_planes];
       attribs[i++] = dma_buf->fds[n_planes];
-      attribs[i++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT + 3 * n_planes;
+      attribs[i++] = plane_offset[n_planes];
       attribs[i++] = dma_buf->offsets[n_planes];
-      attribs[i++] = EGL_DMA_BUF_PLANE0_PITCH_EXT + 3 * n_planes;
+      attribs[i++] = plane_pitch[n_planes];
       attribs[i++] = dma_buf->strides[n_planes];
+      if (use_modifier)
+        {
+          attribs[i++] = plane_mod_lo[n_planes];
+          attribs[i++] = (EGLint) (dma_buf->drm_modifier & 0xffffffff);
+          attribs[i++] = plane_mod_hi[n_planes];
+          attribs[i++] = (EGLint) (dma_buf->drm_modifier >> 32);
+        }
     }
-  attribs[i++] = EGL_YUV_COLOR_SPACE_HINT_EXT;
-  attribs[i++] = EGL_ITU_REC601_EXT;
-  attribs[i++] = EGL_SAMPLE_RANGE_HINT_EXT;
-  attribs[i++] = EGL_YUV_NARROW_RANGE_EXT;
+  /* Color hints: the DDK implements 601/709/2020 and full/narrow
+   * (mali_egl_dma_buf.c) and falls back to per-format defaults when
+   * omitted; explicit hints pin the matrix regardless. 10-bit family
+   * (NV15/P010/YU10) = BT.709 (HD/4K content), 8-bit NV12/YU08 =
+   * BT.601 (decoder default). */
+  switch (dma_buf->drm_format)
+    {
+    case DRM_FORMAT_NV15:
+    case DRM_FORMAT_P010:
+    case DRM_FORMAT_YUV420_10BIT:
+      attribs[i++] = EGL_YUV_COLOR_SPACE_HINT_EXT;
+      attribs[i++] = EGL_ITU_REC709_EXT;
+      attribs[i++] = EGL_SAMPLE_RANGE_HINT_EXT;
+      attribs[i++] = EGL_YUV_NARROW_RANGE_EXT;
+      break;
+    default:
+      attribs[i++] = EGL_YUV_COLOR_SPACE_HINT_EXT;
+      attribs[i++] = EGL_ITU_REC601_EXT;
+      attribs[i++] = EGL_SAMPLE_RANGE_HINT_EXT;
+      attribs[i++] = EGL_YUV_NARROW_RANGE_EXT;
+      break;
+    }
   attribs[i++] = EGL_NONE;
 
   alloc_data = g_new0 (Nv12ExtOesAllocData, 1);
@@ -724,6 +787,16 @@ dma_buf_realize_texture_inner (MetaWaylandBuffer  *buffer,
 
       buffer->dma_buf.texture =
         meta_multi_texture_new_simple (cogl_texture);
+    }
+  else if (multi_format == META_MULTI_TEXTURE_FORMAT_NV12_EXT_OES)
+    {
+      /* Single-image external-OES route (NV15, YU08, YU10): one
+       * whole-buffer EGL image, hardware YUV->RGB at sample time.
+       * The per-plane path below cannot express these formats (the
+       * pseudo-formats have no per-plane subformat; compact 10-bit
+       * plane imports fail EGL_BAD_MATCH on the blob). */
+      return realize_nv12_ext_oes (buffer, cogl_context, egl,
+                                   egl_display, error);
     }
   else
     {
@@ -1997,6 +2070,11 @@ send_modifiers (struct wl_resource      *resource,
   g_assert (wl_resource_get_version (resource) <
             ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION);
 
+  /* v3 has no scanout tranches; scanout-only pairs would advertise a
+   * renderability contract the compositor cannot keep. */
+  if (format->scanout_only)
+    return;
+
   if (!g_hash_table_contains (sent_formats,
                               GUINT_TO_POINTER (format->drm_format)))
     {
@@ -2358,7 +2436,231 @@ filter_formats_by_import_capability (MetaWaylandDmaBufManager  *dma_buf_manager,
       i++;
     }
 
+  /* Scanout-capable formats missing from the EGL-derived table get
+   * (format, modifier) pairs appended from the CRTC primary planes'
+   * modifier tables: the planes display them directly and DMA_DRM
+   * clients cannot negotiate pairs that are not advertised. MPP
+   * delivers 10-bit NV15/NV20 and AFBC variants only through these
+   * pairs (weston advertises the same IN_FORMATS table, which is why
+   * they work there). */
+  {
+    MetaContext *context =
+      meta_wayland_compositor_get_context (dma_buf_manager->compositor);
+    MetaBackend *backend = meta_context_get_backend (context);
+    MetaRenderer *renderer = meta_backend_get_renderer (backend);
+    GHashTableIter iter;
+    gpointer key, value;
+    GList *l;
+    gboolean added = FALSE;
 
+    g_hash_table_iter_init (&iter, scanout_formats);
+    while (g_hash_table_iter_next (&iter, &key, &value))
+      {
+        uint32_t drm_format = GPOINTER_TO_UINT (key);
+        gboolean present = FALSE;
+        int j;
+
+        for (j = 0; j < formats->len; j++)
+          {
+            MetaWaylandDmaBufFormat *e =
+              &g_array_index (formats, MetaWaylandDmaBufFormat, j);
+            if (e->drm_format == drm_format)
+              {
+                present = TRUE;
+                break;
+              }
+          }
+        if (present)
+          continue;
+
+#ifdef HAVE_NATIVE_BACKEND
+        for (l = meta_renderer_get_views (renderer); l; l = l->next)
+          {
+            MetaCrtc *crtc =
+              meta_renderer_view_get_crtc (META_RENDERER_VIEW (l->data));
+            MetaCrtcKms *crtc_kms;
+            MetaKmsPlane *kms_plane;
+            GArray *modifiers;
+            int mi;
+
+            if (!crtc || !META_IS_CRTC_KMS (crtc))
+              continue;
+            crtc_kms = META_CRTC_KMS (crtc);
+            kms_plane = meta_crtc_kms_get_assigned_primary_plane (crtc_kms);
+            if (!kms_plane)
+              continue;
+
+            modifiers =
+              meta_kms_plane_get_modifiers_for_format (kms_plane, drm_format);
+            if (!modifiers)
+              continue;
+            for (mi = 0; mi < modifiers->len; mi++)
+              {
+                MetaWaylandDmaBufFormat entry;
+                uint64_t modifier =
+                  g_array_index (modifiers, uint64_t, mi);
+                int k;
+
+                /* dedup against entries already appended for this
+                 * format by an earlier view */
+                for (k = formats->len; k > 0; )
+                  {
+                    MetaWaylandDmaBufFormat *e =
+                      &g_array_index (formats, MetaWaylandDmaBufFormat,
+                                      k - 1);
+                    if (e->drm_format != drm_format)
+                      break;
+                    if (e->drm_modifier == modifier)
+                      break;
+                    k--;
+                  }
+                if (k > 0 && formats->len > 0)
+                  {
+                    gboolean dup = FALSE;
+                    for (j = formats->len; j > 0; j--)
+                      {
+                        MetaWaylandDmaBufFormat *e =
+                          &g_array_index (formats, MetaWaylandDmaBufFormat,
+                                          j - 1);
+                        if (e->drm_format != drm_format)
+                          break;
+                        if (e->drm_modifier == modifier)
+                          {
+                            dup = TRUE;
+                            break;
+                          }
+                      }
+                    if (dup)
+                      continue;
+                  }
+
+                entry.drm_format = drm_format;
+                entry.drm_modifier = modifier;
+                /* Formats without a format-info entry (NV16/NV20)
+                 * cannot be GL-realized; restrict them to scanout
+                 * tranches. */
+                entry.scanout_only =
+                  meta_format_info_from_drm_format (drm_format) == NULL;
+                g_array_append_val (formats, entry);
+                added = TRUE;
+              }
+          }
+#endif
+      }
+    if (added)
+      g_message ("dmabuf: appended KMS (format, modifier) pairs for "
+                 "scanout-only formats");
+  }
+
+  g_hash_table_destroy (scanout_formats);
+
+  /* Mali AFBC pseudo-format pairs, matching the Rockchip GStreamer
+   * producer's DMA_DRM offer: mppvideodec tags compressed output
+   * YU08/YU10/NV20/YUYV with ARM AFBC, and waylandsink negotiates on
+   * exact (fourcc, modifier) pairs, so without these the decoder's
+   * compressed output cannot link at all. They import through GL (the
+   * Mali texture unit decompresses AFBC). The RK3588 VOP2 lists
+   * YU08/YU10 for its AFBC windows only ("non-Linear mode only" in
+   * rockchip_vop2_reg.c); whether the CRTC primary plane exposes them
+   * is device state, and the scanout appends above already follow
+   * whatever the primary plane advertises.
+   *
+   * The modifier set is queried from the GPU driver at runtime, never
+   * hardcoded: the AFBC superblock geometry is per-SoC (16x16 on
+   * RK3588, 32x8 on RK3572) and the blob already reports what it can
+   * import. An empty answer means the GPU imports no AFBC for the
+   * format and nothing is advertised (linear offers keep working). */
+  {
+    MetaContext *afbc_context =
+      meta_wayland_compositor_get_context (dma_buf_manager->compositor);
+    MetaBackend *afbc_backend = meta_context_get_backend (afbc_context);
+    MetaEgl *egl = meta_backend_get_egl (afbc_backend);
+    ClutterBackend *clutter_backend =
+      meta_backend_get_clutter_backend (afbc_backend);
+    CoglContext *cogl_context =
+      clutter_backend_get_cogl_context (clutter_backend);
+    EGLDisplay egl_display = cogl_context_get_egl_display (cogl_context);
+    /* NV20 is deliberately absent: the blob has no NV20 support at
+     * all (neither the format table nor AFBC), so advertising it
+     * would negotiate 4:2:2 AFBC streams into unimportable buffers;
+     * without the pair the producer's remaining NV20 offer is its
+     * RFBC (64x4) compressed pair. */
+    /* YUYV is deliberately absent like NV20: its multi-texture route
+     * is per-plane GR88 (rejected by the blob) and the ext-OES
+     * fallback only covers NV12, so an advertised YUYV pair would
+     * negotiate into an undisplayable buffer. */
+    static const uint32_t afbc_formats[] = {
+      DRM_FORMAT_YUV420_8BIT,
+      DRM_FORMAT_YUV420_10BIT,
+    };
+    size_t afi;
+
+    for (afi = 0; afi < G_N_ELEMENTS (afbc_formats); afi++)
+      {
+        EGLuint64KHR modifiers[64];
+        EGLint num_modifiers = 0;
+        gboolean added = FALSE;
+        int mi;
+
+        if (!meta_egl_query_dma_buf_modifiers (egl, egl_display,
+                                               afbc_formats[afi],
+                                               G_N_ELEMENTS (modifiers),
+                                               modifiers, NULL,
+                                               &num_modifiers, NULL) ||
+            num_modifiers <= 0)
+          {
+            g_message ("dmabuf: no GPU AFBC modifier advertised for "
+                       "%.4s; keeping the format out",
+                       (char *) &afbc_formats[afi]);
+            continue;
+          }
+
+        for (mi = 0; mi < num_modifiers; mi++)
+          {
+            MetaWaylandDmaBufFormat entry;
+            uint64_t modifier = modifiers[mi];
+            gboolean dup;
+            int k;
+
+            if (modifier == DRM_FORMAT_MOD_INVALID ||
+                modifier == DRM_FORMAT_MOD_LINEAR ||
+                !fourcc_mod_is_vendor (modifier, ARM))
+              continue;
+
+            /* Dedup against pairs the earlier segments (EGL-derived
+             * table, KMS scanout appends) may already carry. */
+            dup = FALSE;
+            for (k = formats->len; k > 0; k--)
+              {
+                MetaWaylandDmaBufFormat *e =
+                  &g_array_index (formats, MetaWaylandDmaBufFormat, k - 1);
+                if (e->drm_format != afbc_formats[afi])
+                  break;
+                if (e->drm_modifier == modifier)
+                  {
+                    dup = TRUE;
+                    break;
+                  }
+              }
+            if (dup)
+              continue;
+
+            entry.drm_format = afbc_formats[afi];
+            entry.drm_modifier = modifier;
+            /* AFBC pairs import through GL; whether the primary
+             * plane also scans them out is device state, the KMS
+             * appends above own that tranche. */
+            entry.scanout_only = FALSE;
+            g_array_append_val (formats, entry);
+            added = TRUE;
+          }
+
+        if (added)
+          g_message ("dmabuf: advertised Mali AFBC pseudo-format pairs "
+                     "for %.4s from the GPU modifier query",
+                     (char *) &afbc_formats[afi]);
+      }
+  }
   gbm_device_destroy (gbm);
   close (fd);
 
@@ -2434,15 +2736,33 @@ init_default_feedback (MetaWaylandDmaBufManager *dma_buf_manager)
   MetaWaylandDmaBufTrancheFlags flags;
   MetaWaylandDmaBufTranche *tranche;
 
+  GArray *render_formats;
+  guint i;
+
   dma_buf_manager->default_feedback =
     meta_wayland_dma_buf_feedback_new (dma_buf_manager->main_device_id);
+
+  /* The default tranche is the renderability contract; scanout-only
+   * formats belong to the scanout tranche exclusively. */
+  render_formats =
+    g_array_new (FALSE, FALSE, sizeof (MetaWaylandDmaBufFormat));
+  for (i = 0; i < dma_buf_manager->formats->len; i++)
+    {
+      MetaWaylandDmaBufFormat f =
+        g_array_index (dma_buf_manager->formats, MetaWaylandDmaBufFormat, i);
+
+      if (f.scanout_only)
+        continue;
+      g_array_append_val (render_formats, f);
+    }
 
   priority = META_WAYLAND_DMA_BUF_TRANCHE_PRIORITY_DEFAULT;
   flags = META_WAYLAND_DMA_BUF_TRANCHE_FLAG_NONE;
   tranche = meta_wayland_dma_buf_tranche_new (dma_buf_manager->main_device_id,
-                                              dma_buf_manager->formats,
+                                              render_formats,
                                               priority,
                                               flags);
+  g_array_unref (render_formats);
   meta_wayland_dma_buf_feedback_add_tranche (dma_buf_manager->default_feedback,
                                              tranche);
 }
