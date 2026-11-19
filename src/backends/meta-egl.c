@@ -31,6 +31,8 @@
 #include <glib-object.h>
 
 #include "backends/meta-backend-private.h"
+
+#include <drm_fourcc.h>
 #include "backends/meta-egl.h"
 #include "backends/meta-egl-ext.h"
 #include "meta/util.h"
@@ -644,6 +646,14 @@ meta_egl_create_dmabuf_image (MetaEgl         *egl,
   EGLint attribs[39];
   int atti = 0;
 
+  /* DRM_FORMAT_MOD_INVALID and DRM_FORMAT_MOD_LINEAR are not legal
+   * values for EGL_DMA_BUF_PLAENn_MODIFIER_LO/HI attributes
+   * (EGL_EXT_image_dma_buf_import_modifiers): the attribute pair must
+   * be omitted entirely for such buffers, and drivers are free to
+   * reject the image otherwise (Mali blobs do, with EGL_BAD_PARAMETER). */
+#define MODIFIER_IS_VALID(m) \
+  ((m) != DRM_FORMAT_MOD_INVALID && (m) != DRM_FORMAT_MOD_LINEAR)
+
   /* This requires the Mesa commit in
    * Mesa 10.3 (08264e5dad4df448e7718e782ad9077902089a07) or
    * Mesa 10.2.7 (55d28925e6109a4afd61f109e845a8a51bd17652).
@@ -669,7 +679,7 @@ meta_egl_create_dmabuf_image (MetaEgl         *egl,
       attribs[atti++] = offsets[0];
       attribs[atti++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
       attribs[atti++] = strides[0];
-      if (modifiers)
+      if (modifiers && MODIFIER_IS_VALID (modifiers[0]))
         {
           attribs[atti++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
           attribs[atti++] = modifiers[0] & 0xFFFFFFFF;
@@ -686,7 +696,7 @@ meta_egl_create_dmabuf_image (MetaEgl         *egl,
       attribs[atti++] = offsets[1];
       attribs[atti++] = EGL_DMA_BUF_PLANE1_PITCH_EXT;
       attribs[atti++] = strides[1];
-      if (modifiers)
+      if (modifiers && MODIFIER_IS_VALID (modifiers[1]))
         {
           attribs[atti++] = EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT;
           attribs[atti++] = modifiers[1] & 0xFFFFFFFF;
@@ -703,7 +713,7 @@ meta_egl_create_dmabuf_image (MetaEgl         *egl,
       attribs[atti++] = offsets[2];
       attribs[atti++] = EGL_DMA_BUF_PLANE2_PITCH_EXT;
       attribs[atti++] = strides[2];
-      if (modifiers)
+      if (modifiers && MODIFIER_IS_VALID (modifiers[2]))
         {
           attribs[atti++] = EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT;
           attribs[atti++] = modifiers[2] & 0xFFFFFFFF;

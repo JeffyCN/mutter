@@ -23,6 +23,9 @@
 #include "backends/native/meta-backend-native-types.h"
 #include "backends/native/meta-device-pool.h"
 #include "backends/native/meta-renderer-native.h"
+#ifdef HAVE_NATIVE_BACKEND
+#include "backends/native/meta-gpu-kms.h"
+#endif
 #include "meta/util.h"
 #include "wayland/meta-wayland-buffer.h"
 #include "wayland/meta-wayland-linux-drm-syncobj.h"
@@ -472,33 +475,45 @@ meta_wayland_drm_syncobj_manager_new (MetaWaylandCompositor *compositor,
       return NULL;
     }
 
-  if (!meta_egl_query_display_attrib (egl, egl_display,
-                                      EGL_DEVICE_EXT, &attrib,
-                                      error))
-    return NULL;
-
-  egl_device = (EGLDeviceEXT) attrib;
-
-  if (meta_egl_egl_device_has_extensions (egl, egl_device, NULL,
-                                          "EGL_EXT_device_drm_render_node",
-                                          NULL))
+  if (meta_egl_query_display_attrib (egl, egl_display,
+                                     EGL_DEVICE_EXT, &attrib,
+                                     NULL))
     {
-      if (!meta_egl_query_device_string (egl, egl_device,
-                                         EGL_DRM_RENDER_NODE_FILE_EXT,
-                                         &device_path, error))
-        return NULL;
+      egl_device = (EGLDeviceEXT) attrib;
+
+      if (meta_egl_egl_device_has_extensions (egl, egl_device, NULL,
+                                              "EGL_EXT_device_drm_render_node",
+                                              NULL))
+        {
+          if (!meta_egl_query_device_string (egl, egl_device,
+                                             EGL_DRM_RENDER_NODE_FILE_EXT,
+                                             &device_path, error))
+            return NULL;
+        }
+
+      if (!device_path &&
+          meta_egl_egl_device_has_extensions (egl, egl_device, NULL,
+                                              "EGL_EXT_device_drm",
+                                              NULL))
+        {
+          if (!meta_egl_query_device_string (egl, egl_device,
+                                             EGL_DRM_DEVICE_FILE_EXT,
+                                             &device_path, error))
+            return NULL;
+        }
     }
 
-  if (!device_path &&
-      meta_egl_egl_device_has_extensions (egl, egl_device, NULL,
-                                          "EGL_EXT_device_drm",
-                                          NULL))
+#ifdef HAVE_NATIVE_BACKEND
+  /* EGL stacks without EGL_EXT_device_query (e.g. libmali) still share
+   * the primary KMS DRM device for timeline syncobjs. */
+  if (!device_path)
     {
-      if (!meta_egl_query_device_string (egl, egl_device,
-                                         EGL_DRM_DEVICE_FILE_EXT,
-                                         &device_path, error))
-        return NULL;
+      GList *gpus = meta_backend_get_gpus (backend);
+
+      if (gpus && META_IS_GPU_KMS (gpus->data))
+        device_path = meta_gpu_kms_get_file_path (META_GPU_KMS (gpus->data));
     }
+#endif
 
   if (!device_path)
     {

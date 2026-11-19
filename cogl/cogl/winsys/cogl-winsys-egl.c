@@ -304,6 +304,8 @@ try_create_context (CoglDisplay *display,
   EGLDisplay edpy;
   EGLConfig config;
   EGLint attribs[11];
+  int version_attrib_index = -1;
+  EGLint gles2_client_version = 3;
   EGLint cfg_attribs[MAX_EGL_CONFIG_ATTRIBS];
   GError *config_error = NULL;
   const char *error_message;
@@ -358,8 +360,14 @@ try_create_context (CoglDisplay *display,
     }
   else if (display->renderer->driver_id == COGL_DRIVER_ID_GLES2)
     {
+      /* YUV multi-texture rendering relies on GL_RG8 textures
+       * (COGL_FEATURE_ID_TEXTURE_RG), core-legal only in an ES3
+       * context; request ES3, falling back to ES2 at creation
+       * failure. ES3 is backwards compatible with the ES2 code
+       * paths. */
       attribs[i++] = EGL_CONTEXT_CLIENT_VERSION;
-      attribs[i++] = 2;
+      version_attrib_index = i;
+      attribs[i++] = gles2_client_version;
     }
 
   if (egl_renderer->private_features &
@@ -385,6 +393,25 @@ try_create_context (CoglDisplay *display,
                                                    config,
                                                    EGL_NO_CONTEXT,
                                                    attribs);
+    }
+
+  if (egl_display->egl_context == EGL_NO_CONTEXT &&
+      version_attrib_index >= 0 && gles2_client_version == 3)
+    {
+      /* ES3 unavailable: retry with a plain ES2 context */
+      attribs[version_attrib_index] = 2;
+      gles2_client_version = 2;
+      if (egl_renderer->private_features &
+          COGL_EGL_WINSYS_FEATURE_NO_CONFIG_CONTEXT)
+        egl_display->egl_context = eglCreateContext (edpy,
+                                                     EGL_NO_CONFIG_KHR,
+                                                     EGL_NO_CONTEXT,
+                                                     attribs);
+      else
+        egl_display->egl_context = eglCreateContext (edpy,
+                                                     config,
+                                                     EGL_NO_CONTEXT,
+                                                     attribs);
     }
 
   if (egl_display->egl_context == EGL_NO_CONTEXT)

@@ -763,7 +763,8 @@ cogl_driver_gles2_update_features (CoglDriver   *driver,
     COGL_FLAGS_SET (context->features,
                     COGL_FEATURE_ID_BLIT_FRAMEBUFFER, TRUE);
 
-  if (_cogl_check_extension ("GL_OES_element_index_uint", gl_extensions))
+  if (COGL_CHECK_GL_VERSION (gl_major, gl_minor, 3, 0) ||
+      _cogl_check_extension ("GL_OES_element_index_uint", gl_extensions))
     {
       COGL_FLAGS_SET (context->features,
                       COGL_FEATURE_ID_UNSIGNED_INT_INDICES, TRUE);
@@ -811,7 +812,8 @@ cogl_driver_gles2_update_features (CoglDriver   *driver,
     COGL_FLAGS_SET (context->features,
                     COGL_FEATURE_ID_TEXTURE_HALF_FLOAT, TRUE);
 
-  if (_cogl_check_extension ("GL_EXT_unpack_subimage", gl_extensions))
+  if (COGL_CHECK_GL_VERSION (gl_major, gl_minor, 3, 0) ||
+      _cogl_check_extension ("GL_EXT_unpack_subimage", gl_extensions))
     COGL_FLAGS_SET (private_features,
                     COGL_PRIVATE_FEATURE_UNPACK_SUBIMAGE, TRUE);
 
