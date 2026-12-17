@@ -32,6 +32,7 @@
 #include <libinput.h>
 #include <linux/input.h>
 #include <math.h>
+#include <sys/resource.h>
 
 #include "backends/meta-cursor-tracker-private.h"
 #include "backends/meta-fd-source.h"
@@ -3059,6 +3060,10 @@ input_thread (MetaSeatImpl *seat_impl)
   MetaProfiler *profiler = meta_context_get_profiler (context);
 #endif
   struct xkb_keymap *xkb_keymap;
+
+  /* Elevate libinput/evdev dispatch priority directly on embedded root
+   * sessions where RTKit is absent (best-effort; ignored on EPERM). */
+  setpriority (PRIO_PROCESS, 0, -15);
 
   g_main_context_push_thread_default (seat_impl->input_context);
 

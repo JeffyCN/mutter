@@ -19,8 +19,18 @@
 
 #include "backends/native/meta-thread-private.h"
 
+#include <errno.h>
 #include <glib.h>
+#include <sched.h>
 #include <sys/resource.h>
+
+#ifndef SCHED_RESET_ON_FORK
+#define SCHED_RESET_ON_FORK 0x40000000
+#endif
+
+#define FALLBACK_HIGH_PRIORITY_NICE -15
+#define FALLBACK_REALTIME_PRIORITY 20
+#define FALLBACK_RTTIME_USEC 200000
 
 #include "backends/meta-backend-private.h"
 #include "backends/meta-backend-types.h"
@@ -84,6 +94,7 @@ typedef struct _MetaThreadPrivate
 
   struct {
     MetaDBusRealtimeKit1 *rtkit_proxy;
+    gboolean rtkit_unavailable;
     GThread *thread;
     pid_t thread_id;
     GMutex init_mutex;
@@ -222,12 +233,116 @@ get_rtkit_property (MetaDBusRealtimeKit1  *rtkit_proxy,
 }
 
 static gboolean
+request_high_priority_scheduling_direct (MetaThread  *thread,
+                                         GError     **error)
+{
+  MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
+  struct sched_param param = { 0 };
+
+  sched_setscheduler (priv->kernel.thread_id, SCHED_OTHER, &param);
+  if (setpriority (PRIO_PROCESS, priv->kernel.thread_id,
+                   FALLBACK_HIGH_PRIORITY_NICE) != 0)
+    {
+      int saved_errno = errno;
+      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (saved_errno),
+                   "setpriority(%d) failed: %s",
+                   FALLBACK_HIGH_PRIORITY_NICE, g_strerror (saved_errno));
+      return FALSE;
+    }
+
+  meta_topic (META_DEBUG_BACKEND,
+              "Set '%s' thread nice level to %d directly (no RTKit)",
+              priv->name, FALLBACK_HIGH_PRIORITY_NICE);
+  return TRUE;
+}
+
+static gboolean
+request_realtime_scheduling_direct (MetaThread  *thread,
+                                    GError     **error)
+{
+  MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
+  struct rlimit rl;
+  struct sched_param param = { 0 };
+  int min_prio, max_prio;
+
+  rl.rlim_cur = FALLBACK_RTTIME_USEC;
+  rl.rlim_max = FALLBACK_RTTIME_USEC;
+  if (setrlimit (RLIMIT_RTTIME, &rl) != 0)
+    {
+      int saved_errno = errno;
+      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (saved_errno),
+                   "Failed to set RLIMIT_RTTIME: %s",
+                   g_strerror (saved_errno));
+      return FALSE;
+    }
+
+  min_prio = sched_get_priority_min (SCHED_RR);
+  max_prio = sched_get_priority_max (SCHED_RR);
+  if (min_prio < 0 || max_prio < min_prio)
+    param.sched_priority = FALLBACK_REALTIME_PRIORITY;
+  else
+    param.sched_priority = CLAMP (FALLBACK_REALTIME_PRIORITY,
+                                  min_prio, max_prio);
+
+  if (sched_setscheduler (priv->kernel.thread_id,
+                          SCHED_RR | SCHED_RESET_ON_FORK,
+                          &param) != 0)
+    {
+      int saved_errno = errno;
+
+      /* If RT scheduling is blocked (e.g. cgroup rt_runtime_us == 0),
+       * still elevate nice priority before giving up. */
+      if (request_high_priority_scheduling_direct (thread, NULL))
+        return TRUE;
+
+      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (saved_errno),
+                   "sched_setscheduler(SCHED_RR, %d) failed: %s",
+                   param.sched_priority, g_strerror (saved_errno));
+      return FALSE;
+    }
+
+  meta_topic (META_DEBUG_BACKEND,
+              "Set '%s' thread SCHED_RR priority to %d directly (no RTKit)",
+              priv->name, param.sched_priority);
+  return TRUE;
+}
+
+static gboolean
+request_normal_scheduling_direct (MetaThread  *thread,
+                                  GError     **error)
+{
+  MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
+  struct sched_param param = { 0 };
+
+  sched_setscheduler (priv->kernel.thread_id, SCHED_OTHER, &param);
+  if (setpriority (PRIO_PROCESS, priv->kernel.thread_id, 0) != 0)
+    {
+      int saved_errno = errno;
+      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (saved_errno),
+                   "setpriority(0) failed: %s", g_strerror (saved_errno));
+      return FALSE;
+    }
+
+  meta_topic (META_DEBUG_BACKEND,
+              "Set '%s' thread to normal priority directly (no RTKit)",
+              priv->name);
+  return TRUE;
+}
+
+static gboolean
 ensure_realtime_kit_proxy (MetaThread  *thread,
                            GError     **error)
 {
   MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
   g_autoptr (MetaDBusRealtimeKit1) rtkit_proxy = NULL;
   g_autoptr (GError) local_error = NULL;
+
+  if (priv->kernel.rtkit_unavailable)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                           "RTKit unavailable");
+      return FALSE;
+    }
 
   if (priv->kernel.rtkit_proxy)
     return TRUE;
@@ -241,6 +356,7 @@ ensure_realtime_kit_proxy (MetaThread  *thread,
                                                     &local_error);
   if (!rtkit_proxy)
     {
+      priv->kernel.rtkit_unavailable = TRUE;
       g_dbus_error_strip_remote_error (local_error);
       g_propagate_prefixed_error (error, g_steal_pointer (&local_error),
                                   "Failed to acquire RTKit D-Bus proxy: ");
@@ -259,8 +375,8 @@ request_high_priority_scheduling (MetaThread  *thread,
   g_autoptr (GError) local_error = NULL;
   uint32_t nice_level;
 
-  if (!ensure_realtime_kit_proxy (thread, error))
-    return FALSE;
+  if (!ensure_realtime_kit_proxy (thread, NULL))
+    return request_high_priority_scheduling_direct (thread, error);
 
   nice_level = meta_dbus_realtime_kit1_get_min_nice_level (priv->kernel.rtkit_proxy);
   if (nice_level == 0)
@@ -269,19 +385,19 @@ request_high_priority_scheduling (MetaThread  *thread,
 
       nice_level_variant = get_rtkit_property (priv->kernel.rtkit_proxy,
                                                "MinNiceLevel",
-                                               error);
+                                               &local_error);
       if (!nice_level_variant)
-        return FALSE;
+        {
+          priv->kernel.rtkit_unavailable = TRUE;
+          g_clear_object (&priv->kernel.rtkit_proxy);
+          return request_high_priority_scheduling_direct (thread, error);
+        }
 
       nice_level = g_variant_get_int32 (nice_level_variant);
     }
 
   if (nice_level == 0)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "Minimum real time scheduling nice_level is 0");
-      return FALSE;
-    }
+    return request_high_priority_scheduling_direct (thread, error);
 
   meta_topic (META_DEBUG_BACKEND, "Setting '%s' thread nice level to %d",
               priv->name, nice_level);
@@ -291,6 +407,9 @@ request_high_priority_scheduling (MetaThread  *thread,
                                                                     NULL,
                                                                     &local_error))
     {
+      if (request_high_priority_scheduling_direct (thread, NULL))
+        return TRUE;
+
       g_dbus_error_strip_remote_error (local_error);
       g_propagate_error (error, g_steal_pointer (&local_error));
       return FALSE;
@@ -309,8 +428,8 @@ request_realtime_scheduling (MetaThread  *thread,
   struct rlimit rl;
   uint32_t priority;
 
-  if (!ensure_realtime_kit_proxy (thread, error))
-    return FALSE;
+  if (!ensure_realtime_kit_proxy (thread, NULL))
+    return request_realtime_scheduling_direct (thread, error);
 
   priority = meta_dbus_realtime_kit1_get_max_realtime_priority (priv->kernel.rtkit_proxy);
   if (priority == 0)
@@ -319,9 +438,13 @@ request_realtime_scheduling (MetaThread  *thread,
 
       priority_variant = get_rtkit_property (priv->kernel.rtkit_proxy,
                                              "MaxRealtimePriority",
-                                             error);
+                                             &local_error);
       if (!priority_variant)
-        return FALSE;
+        {
+          priv->kernel.rtkit_unavailable = TRUE;
+          g_clear_object (&priv->kernel.rtkit_proxy);
+          return request_realtime_scheduling_direct (thread, error);
+        }
 
       priority = g_variant_get_int32 (priority_variant);
     }
@@ -336,9 +459,13 @@ request_realtime_scheduling (MetaThread  *thread,
 
       rttime_variant = get_rtkit_property (priv->kernel.rtkit_proxy,
                                            "RTTimeUSecMax",
-                                           error);
+                                           &local_error);
       if (!rttime_variant)
-        return FALSE;
+        {
+          priv->kernel.rtkit_unavailable = TRUE;
+          g_clear_object (&priv->kernel.rtkit_proxy);
+          return request_realtime_scheduling_direct (thread, error);
+        }
 
       rttime = g_variant_get_int64 (rttime_variant);
     }
@@ -363,6 +490,9 @@ request_realtime_scheduling (MetaThread  *thread,
                                                                NULL,
                                                                &local_error))
     {
+      if (request_realtime_scheduling_direct (thread, NULL))
+        return TRUE;
+
       g_dbus_error_strip_remote_error (local_error);
       g_propagate_error (error, g_steal_pointer (&local_error));
       return FALSE;
@@ -378,8 +508,8 @@ request_normal_scheduling (MetaThread  *thread,
   MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
   g_autoptr (GError) local_error = NULL;
 
-  if (!ensure_realtime_kit_proxy (thread, error))
-    return FALSE;
+  if (!ensure_realtime_kit_proxy (thread, NULL))
+    return request_normal_scheduling_direct (thread, error);
 
   meta_topic (META_DEBUG_BACKEND, "Setting '%s' thread to normal priority", priv->name);
   if (!meta_dbus_realtime_kit1_call_make_thread_high_priority_sync (priv->kernel.rtkit_proxy,
@@ -388,9 +518,9 @@ request_normal_scheduling (MetaThread  *thread,
                                                                     NULL,
                                                                     &local_error))
     {
-      g_dbus_error_strip_remote_error (local_error);
-      g_propagate_error (error, g_steal_pointer (&local_error));
-      return FALSE;
+      priv->kernel.rtkit_unavailable = TRUE;
+      g_clear_object (&priv->kernel.rtkit_proxy);
+      return request_normal_scheduling_direct (thread, error);
     }
 
   return TRUE;
