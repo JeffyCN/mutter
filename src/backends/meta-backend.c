@@ -67,6 +67,8 @@
 #include "backends/meta-monitor-manager-dummy.h"
 #include "backends/meta-remote-access-controller-private.h"
 #include "backends/meta-renderdoc.h"
+#include "backends/meta-renderer.h"
+#include "backends/meta-stage-view.h"
 #include "backends/meta-settings-private.h"
 #include "backends/meta-stage-private.h"
 #include "clutter/clutter-mutter.h"
@@ -205,6 +207,8 @@ struct _MetaBackendPrivate
   GDBusConnection *system_bus;
 
   uint32_t last_pointer_motion;
+  int64_t last_pointer_activity_us;
+  guint pointer_idle_timeout_id;
 
   MetaRenderdoc *renderdoc;
 };
@@ -232,6 +236,7 @@ meta_backend_dispose (GObject *object)
   MetaBackend *backend = META_BACKEND (object);
   MetaBackendPrivate *priv = meta_backend_get_instance_private (backend);
 
+  g_clear_handle_id (&priv->pointer_idle_timeout_id, g_source_remove);
   g_clear_pointer (&priv->cursor_tracker, meta_cursor_tracker_destroy);
   g_clear_object (&priv->current_device);
   g_clear_object (&priv->monitor_manager);
@@ -433,6 +438,115 @@ meta_backend_update_last_device (MetaBackend        *backend,
     }
 }
 
+#define DEFAULT_SOFTWARE_CURSOR_IDLE_TIMEOUT_MS 3000
+
+static int
+get_software_cursor_idle_timeout_ms (void)
+{
+  static int timeout_ms = -1;
+
+  if (G_UNLIKELY (timeout_ms < 0))
+    {
+      const char *env = g_getenv ("MUTTER_CURSOR_IDLE_TIMEOUT_MS");
+
+      if (env && *env)
+        {
+          char *end = NULL;
+          long val = strtol (env, &end, 10);
+
+          timeout_ms = (end != env && val >= 0 && val <= 3600000)
+            ? (int) val
+            : DEFAULT_SOFTWARE_CURSOR_IDLE_TIMEOUT_MS;
+        }
+      else
+        {
+          timeout_ms = DEFAULT_SOFTWARE_CURSOR_IDLE_TIMEOUT_MS;
+        }
+    }
+
+  return timeout_ms;
+}
+
+static gboolean
+backend_uses_software_cursor (MetaBackend *backend)
+{
+  MetaBackendPrivate *priv = meta_backend_get_instance_private (backend);
+  GList *l;
+
+  if (!priv->renderer)
+    return FALSE;
+
+  for (l = meta_renderer_get_views (priv->renderer); l; l = l->next)
+    {
+      MetaStageView *view = META_STAGE_VIEW (l->data);
+
+      if (!meta_stage_view_is_cursor_overlay_inhibited (view))
+        return TRUE;
+    }
+
+  return FALSE;
+}
+
+static gboolean
+on_pointer_idle_timeout (gpointer user_data)
+{
+  MetaBackend *backend = META_BACKEND (user_data);
+  MetaBackendPrivate *priv = meta_backend_get_instance_private (backend);
+  int timeout_ms = get_software_cursor_idle_timeout_ms ();
+  int64_t timeout_us = (int64_t) timeout_ms * 1000;
+  int64_t elapsed_us;
+
+  priv->pointer_idle_timeout_id = 0;
+
+  if (timeout_ms <= 0 || !priv->cursor_tracker)
+    return G_SOURCE_REMOVE;
+
+  elapsed_us = g_get_monotonic_time () - priv->last_pointer_activity_us;
+  if (elapsed_us < timeout_us)
+    {
+      guint remaining_ms =
+        (guint) MAX (1, (timeout_us - elapsed_us + 999) / 1000);
+
+      priv->pointer_idle_timeout_id =
+        g_timeout_add (remaining_ms, on_pointer_idle_timeout, backend);
+      g_source_set_name_by_id (priv->pointer_idle_timeout_id,
+                               "[mutter] pointer_idle_timeout");
+      return G_SOURCE_REMOVE;
+    }
+
+  if (backend_uses_software_cursor (backend))
+    meta_cursor_tracker_set_pointer_visible (priv->cursor_tracker, FALSE);
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+set_pointer_visible (MetaBackend *backend,
+                     gboolean     visible)
+{
+  MetaBackendPrivate *priv = meta_backend_get_instance_private (backend);
+  int timeout_ms;
+
+  if (!visible)
+    {
+      g_clear_handle_id (&priv->pointer_idle_timeout_id, g_source_remove);
+      meta_cursor_tracker_set_pointer_visible (priv->cursor_tracker, FALSE);
+      return;
+    }
+
+  priv->last_pointer_activity_us = g_get_monotonic_time ();
+  meta_cursor_tracker_set_pointer_visible (priv->cursor_tracker, TRUE);
+
+  timeout_ms = get_software_cursor_idle_timeout_ms ();
+  if (timeout_ms > 0 && priv->pointer_idle_timeout_id == 0)
+    {
+      priv->pointer_idle_timeout_id =
+        g_timeout_add ((guint) timeout_ms, on_pointer_idle_timeout, backend);
+      g_source_set_name_by_id (priv->pointer_idle_timeout_id,
+                               "[mutter] pointer_idle_timeout");
+    }
+}
+
 static inline gboolean
 determine_hotplug_pointer_visibility (ClutterSeat *seat)
 {
@@ -487,8 +601,8 @@ on_device_added (ClutterSeat        *seat,
       (device_type == CLUTTER_TOUCHSCREEN_DEVICE ||
        device_type == CLUTTER_POINTER_DEVICE))
     {
-      meta_cursor_tracker_set_pointer_visible (priv->cursor_tracker,
-                                               determine_hotplug_pointer_visibility (seat));
+      set_pointer_visible (backend,
+                           determine_hotplug_pointer_visibility (seat));
     }
 
   if (device_type == CLUTTER_TOUCHSCREEN_DEVICE ||
@@ -521,13 +635,11 @@ on_device_removed (ClutterSeat        *seat,
    */
   if (priv->current_device == device)
     {
-      MetaCursorTracker *cursor_tracker = priv->cursor_tracker;
-
       g_clear_object (&priv->current_device);
       g_clear_handle_id (&priv->device_update_idle_id, g_source_remove);
 
-      meta_cursor_tracker_set_pointer_visible (cursor_tracker,
-                                               determine_hotplug_pointer_visibility (seat));
+      set_pointer_visible (backend,
+                           determine_hotplug_pointer_visibility (seat));
     }
 
   if (priv->current_device == device)
@@ -599,8 +711,8 @@ on_started (MetaContext *context,
   MetaBackendPrivate *priv = meta_backend_get_instance_private (backend);
   ClutterSeat *seat = priv->default_seat;
 
-  meta_cursor_tracker_set_pointer_visible (priv->cursor_tracker,
-                                           determine_hotplug_pointer_visibility (seat));
+  set_pointer_visible (backend,
+                       determine_hotplug_pointer_visibility (seat));
 }
 
 static gboolean
@@ -1152,7 +1264,6 @@ update_pointer_visibility_from_event (MetaBackend  *backend,
                                       ClutterEvent *event)
 {
   MetaBackendPrivate *priv = meta_backend_get_instance_private (backend);
-  MetaCursorTracker *cursor_tracker = priv->cursor_tracker;
   ClutterInputDevice *device;
   ClutterInputDeviceType device_type;
   uint32_t time_ms;
@@ -1169,12 +1280,12 @@ update_pointer_visibility_from_event (MetaBackend  *backend,
   switch (device_type)
     {
     case CLUTTER_TOUCHSCREEN_DEVICE:
-      meta_cursor_tracker_set_pointer_visible (cursor_tracker, FALSE);
+      set_pointer_visible (backend, FALSE);
       break;
     case CLUTTER_POINTER_DEVICE:
     case CLUTTER_TOUCHPAD_DEVICE:
       priv->last_pointer_motion = time_ms;
-      meta_cursor_tracker_set_pointer_visible (cursor_tracker, TRUE);
+      set_pointer_visible (backend, TRUE);
       break;
     case CLUTTER_TABLET_DEVICE:
     case CLUTTER_PEN_DEVICE:
@@ -1182,7 +1293,7 @@ update_pointer_visibility_from_event (MetaBackend  *backend,
     case CLUTTER_CURSOR_DEVICE:
       if (meta_is_wayland_compositor () &&
           time_ms > priv->last_pointer_motion + HIDDEN_POINTER_TIMEOUT)
-        meta_cursor_tracker_set_pointer_visible (cursor_tracker, FALSE);
+        set_pointer_visible (backend, FALSE);
       break;
     case CLUTTER_KEYBOARD_DEVICE:
     case CLUTTER_PAD_DEVICE:
